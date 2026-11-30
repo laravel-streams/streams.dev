@@ -9,10 +9,22 @@ use Symfony\Component\Process\Process;
  * Where a package's reference docs are copied to and from.
  * Installed and not-installed packages use the same site folder.
  * The branch is the package's official line. This site may install a
- * release-candidate checkout for itself; docs are not written there.
+ * release-candidate checkout for itself; docs are not written there, so the
+ * _rc candidate is always last: checkout() returns the first candidate that is
+ * on the documented branch, and the RC tree must never win that race.
  */
 class PackageDocs
 {
+    /**
+     * Frontmatter every synced page carries in both directions. STYLE.md
+     * defines them and tests/Feature/DocsContentTest.php enforces them on the
+     * site corpus; docs:sync enforces them on the way in so a page cannot be
+     * copied first and found invalid afterwards.
+     *
+     * @var list<string>
+     */
+    public const SHARED_KEYS = ['title', 'nav_title', 'description', 'section', 'package', 'order', 'tags', 'status'];
+
     /**
      * @var array<string, array{branch: string, candidates: list<string>}>
      */
@@ -23,11 +35,11 @@ class PackageDocs
         ],
         'ui' => [
             'branch' => '1.0',
-            'candidates' => ['../_rc/streams-ui', '../_packages/streams-ui', '../streams-ui'],
+            'candidates' => ['../_packages/streams-ui', '../streams-ui', '../_rc/streams-ui'],
         ],
         'api' => [
             'branch' => '1.0',
-            'candidates' => ['../_rc/streams-api', '../_packages/streams-api', '../streams-api'],
+            'candidates' => ['../_packages/streams-api', '../streams-api', '../_rc/streams-api'],
         ],
         'sdk' => [
             'branch' => '1.0',
@@ -35,7 +47,7 @@ class PackageDocs
         ],
         'testing' => [
             'branch' => '1.0',
-            'candidates' => ['../_rc/streams-testing', '../_packages/streams-testing', '../streams-testing'],
+            'candidates' => ['../_packages/streams-testing', '../streams-testing', '../_rc/streams-testing'],
         ],
         'client' => [
             'branch' => 'master',
@@ -55,10 +67,33 @@ class PackageDocs
     {
         static::assertKnown($package);
 
+        return static::siteRoot().'/'.$package;
+    }
+
+    /**
+     * The folder that holds one folder per package. STREAMS_DOCS_ROOT moves it,
+     * which is how the tests run against a scratch tree.
+     */
+    public static function siteRoot(): string
+    {
         $root = getenv('STREAMS_DOCS_ROOT');
         $root = ($root !== false && $root !== '') ? $root : base_path('docs/packages');
 
-        return rtrim($root, '/').'/'.$package;
+        return rtrim($root, '/');
+    }
+
+    /**
+     * The two files that point at synced pages. They live next to the package
+     * folders, so moving the site root moves them too.
+     */
+    public static function navPath(): string
+    {
+        return dirname(static::siteRoot()).'/nav.json';
+    }
+
+    public static function registryPath(): string
+    {
+        return dirname(static::siteRoot()).'/registry.json';
     }
 
     /**
@@ -134,12 +169,86 @@ class PackageDocs
         }
     }
 
+    /**
+     * Refuse to read from, or write to, a checkout that is not exactly what its
+     * upstream holds.
+     *
+     * A pull copies the working tree, not origin, so a checkout sitting behind
+     * its branch silently copies older prose over newer site pages and offers no
+     * deletes at all — the sync looks like a no-op while it regresses content.
+     * A push onto a stale checkout has the same problem in reverse. Neither is
+     * recoverable by looking at the diff afterwards, so this fails closed: the
+     * fetch has to work, an upstream has to exist, and the two commits must be
+     * the same commit.
+     */
+    public static function assertFresh(string $checkout): void
+    {
+        $branch = static::branch($checkout);
+
+        if ($branch === 'HEAD') {
+            throw new RuntimeException("{$checkout} is a detached HEAD. Check out the documented branch before syncing.");
+        }
+
+        $fetch = new Process(['git', 'fetch', '--quiet', 'origin'], $checkout);
+        $fetch->run();
+
+        if (! $fetch->isSuccessful()) {
+            throw new RuntimeException(
+                "Could not fetch origin in {$checkout}: ".trim($fetch->getErrorOutput()).
+                ' Refusing to sync against history that could not be checked.'
+            );
+        }
+
+        $resolve = static::git($checkout, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', $branch.'@{upstream}']);
+        $upstream = trim($resolve['output']);
+
+        if ($resolve['code'] !== 0 || $upstream === '') {
+            throw new RuntimeException(
+                "{$checkout} has no upstream for {$branch}, so docs:sync cannot tell whether it is current. ".
+                "Push the branch, or point it at one with git branch --set-upstream-to=origin/{$branch}."
+            );
+        }
+
+        $head = static::commit($checkout, 'HEAD');
+        $remote = static::commit($checkout, $upstream);
+
+        if ($head !== $remote) {
+            $counts = static::git($checkout, ['rev-list', '--left-right', '--count', 'HEAD...'.$upstream]);
+            $counts = preg_split('/\s+/', trim($counts['output'])) ?: ['0', '0'];
+            [$ahead, $behind] = array_pad(array_map('intval', $counts), 2, 0);
+
+            throw new RuntimeException(
+                "{$checkout} is at {$head} but {$upstream} is at {$remote} ({$ahead} ahead, {$behind} behind). ".
+                'docs:sync only reads or writes a checkout that is exactly its upstream; bring it in line with git pull --ff-only first.'
+            );
+        }
+    }
+
     public static function branch(string $checkout): string
     {
-        $process = new Process(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], $checkout);
-        $process->mustRun();
+        return trim(static::git($checkout, ['rev-parse', '--abbrev-ref', 'HEAD'])['output']);
+    }
 
-        return trim($process->getOutput());
+    /**
+     * Full commit hash a revision resolves to.
+     */
+    public static function commit(string $checkout, string $revision): string
+    {
+        return trim(static::git($checkout, ['rev-parse', $revision])['output']);
+    }
+
+    /**
+     * Run git in $checkout. Never throws: callers decide what a failure means.
+     *
+     * @param  list<string>  $arguments
+     * @return array{code: int, output: string}
+     */
+    protected static function git(string $checkout, array $arguments): array
+    {
+        $process = new Process(array_merge(['git', '-C', $checkout], $arguments));
+        $process->run();
+
+        return ['code' => $process->getExitCode() ?? 1, 'output' => $process->getOutput().$process->getErrorOutput()];
     }
 
     public static function gitTop(string $directory): string

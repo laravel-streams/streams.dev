@@ -89,7 +89,7 @@ Keep real values local, including webhook URLs; commit only empty placeholders o
 
 ### Contributing to docs
 
-1. Edit hub guides in `streams/data/docs/`. Edit package reference in `docs/packages/{name}/`, then `php artisan docs:sync push {name}` to copy it into that package's checkout.
+1. Edit hub guides in `streams/data/docs/`. Edit package reference in `docs/packages/{name}/`, then `php artisan docs:sync push {name}` to copy it into that package's checkout. A push names one package, and the sync refuses before writing if that checkout is not exactly on its upstream or a tree is dirty; `--dry-run` prints the plan without writing.
 2. Follow frontmatter conventions in `STYLE.md`. Package sidebar headings live in `docs/nav.json`.
 3. Hub pages link to package docs; avoid duplicating reference material.
 

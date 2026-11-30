@@ -1,6 +1,6 @@
 # Streams.dev Style Guide
 
-Hub guides live in this repository. Package reference is copied into `docs/packages/{name}/` and synced with the package repository that owns it (`php artisan docs:sync`). Installed and not-installed packages use that same folder.
+Hub guides live in this repository. Package reference is copied into `docs/packages/{name}/` and synced with the package repository that owns it (`php artisan docs:sync`). Installed and not-installed packages use that same folder. The sync refuses before it writes anything — see *Contributing documentation* in `/docs` for what it checks and what `--prune`, `--force` and `--dry-run` mean.
 
 ## Documentation locations
 

@@ -16,6 +16,8 @@ tracking_task: null
 
 Hub guides live in this repository under `streams/data/docs/`. Package reference lives in `docs/packages/{name}/` — one folder per package, whether or not this site installs it. `php artisan docs:sync` copies that folder to and from the package repository. Sidebar headings are pointers in `docs/nav.json`, not a second copy of the prose.
 
+`docs:sync` refuses rather than guessing, so read what it prints. It works on a package checkout that sits exactly on its own upstream commit, and both trees must be clean. A package page that a folder no longer has is kept, not deleted: pass `--prune` to delete it, and if the page is still listed in `docs/nav.json` or `docs/registry.json` the command refuses until you edit those too. A pull runs the docs tests on what it just wrote before it will commit anything, and restores the previous files if they fail. `--dry-run` prints the whole plan and writes nothing, so start there.
+
 | Section | Path | URL |
 |---------|------|-----|
 | Hub guides | `streams/data/docs/` | `/docs/{id}` |
