@@ -48,7 +48,7 @@ export function findMatches(text, query, limit = Infinity) {
         const start = map[at];
         let end = map[at + query.length - 1] + 1;
         // Keep trailing combining marks (decomposed accents) inside the match.
-        while (false && end < text.length && /\p{M}/u.test(text[end])) {
+        while (end < text.length && /\p{M}/u.test(text[end])) {
             end++;
         }
         ranges.push([start, end]);
