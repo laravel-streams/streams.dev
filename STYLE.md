@@ -1,6 +1,6 @@
 # Streams.dev Style Guide
 
-Hub guides live in this repository. Package reference is copied into `docs/packages/{name}/` and synced with the package repository that owns it (`php artisan docs:sync`). Installed and not-installed packages use that same folder.
+Hub guides live in this repository. Package reference is copied into `docs/packages/{name}/` and synced with the package repository that owns it (`php artisan docs:sync pull {name}`, `docs:sync push {name}`). Installed and not-installed packages use that same folder. [Documentation ownership](#documentation-ownership) covers which frontmatter keys each side owns and what a sync refuses to do.
 
 ## Documentation locations
 
@@ -32,6 +32,24 @@ tracking_task: null              # pending, or an id, when status is partial or 
 ```
 
 Entry `id` is the filename without `.md`. `tests/Feature/DocsContentTest.php` enforces these keys, the enums, unique titles, a language on every code fence, root-relative links, parseable `json` blocks, and no `# H1` in the body (the layout renders `title` as the H1).
+
+## Documentation ownership
+
+Package reference is written in the package repository and published here. Which side owns which field follows one question: who can say it is false.
+
+- **The package** owns page prose and the seven descriptive keys — `title`, `nav_title`, `description`, `section`, `package`, `order`, `tags`. Their truth-maker is the package's own code, so they travel with the prose.
+- **This site** owns `status`, `tracking_task` and `editorial_status`. They record what the registry audit in `docs/REGISTRY.md` has verified, so a page arriving from a package is not evidence about them and a sync neither demands nor honours them.
+
+`php artisan docs:sync pull {name}` copies prose in and puts this site's three lines back at the positions this site had them; `docs:sync push {name}` removes those three lines before prose lands in the package. Nothing else is rewritten: quoting, key order, comments and body prose move byte for byte. Where this site holds no value to restore — a page it has never published — the sync refuses and names the page, because inventing a `status` there is the failure this split exists to prevent.
+
+A sync also refuses before it writes anything, rather than after:
+
+- the package checkout is not exactly its branch's upstream. A pull reads the working tree, so a checkout sitting behind its branch copies older prose over newer site pages and reports nothing odd. `git pull --ff-only` first.
+- the destination tree is dirty.
+- an incoming page is missing any of the seven descriptive keys. Every offender is named in one pass; `--force` copies them anyway and affects nothing else.
+- the docs checks disagree with what was written. A pull runs `DocsContentTest` and `DocsRegistryTest` after writing and before `--commit`, and puts each file back exactly as it was if they fail. A check that times out or dies counts as failing, not passing. `--skip-lint` skips them and says so in the output.
+
+A sync never deletes a page in either direction. A page present on one side and missing from the other means nobody wrote it there, which is not evidence that anyone meant to remove it. `push` names one package; a bare `docs:sync push` writes nowhere, because it would otherwise commit into six repositories that other people release from.
 
 ## Hub vs section content
 

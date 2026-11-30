@@ -14,7 +14,7 @@ tracking_task: null
 
 ## Where docs live
 
-Hub guides live in this repository under `streams/data/docs/`. Package reference lives in `docs/packages/{name}/` — one folder per package, whether or not this site installs it. `php artisan docs:sync` copies that folder to and from the package repository. Sidebar headings are pointers in `docs/nav.json`, not a second copy of the prose.
+Hub guides live in this repository under `streams/data/docs/`. Package reference lives in `docs/packages/{name}/` — one folder per package, whether or not this site installs it. `php artisan docs:sync pull {name}` copies that folder in from the package repository and `docs:sync push {name}` copies it back; `pull` may name every package, `push` names exactly one. A sync reads a checkout only when it sits exactly on its branch's upstream, never deletes a page, and runs the docs checks after a pull before it will commit. Sidebar headings are pointers in `docs/nav.json`, not a second copy of the prose.
 
 | Section | Path | URL |
 |---------|------|-----|
