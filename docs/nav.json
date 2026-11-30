@@ -13,15 +13,11 @@
             },
             {
                 "label": "Runtime",
-                "pages": ["routes", "caching", "views-and-includes", "assets", "images"]
+                "pages": ["routes", "authorization", "caching", "views-and-includes", "assets", "images"]
             },
             {
                 "label": "Extend",
                 "pages": ["applications", "addons", "macros", "callbacks", "integrator", "facades-and-helpers", "extending-core"]
-            },
-            {
-                "label": "Planned",
-                "pages": ["authorization"]
             }
         ]
     },
@@ -79,11 +75,7 @@
             },
             {
                 "label": "Tools",
-                "pages": ["commands", "mcp", "tall-components", "ai-prompts"]
-            },
-            {
-                "label": "Planned",
-                "pages": ["tap"]
+                "pages": ["commands", "mcp", "tall-components", "ai-prompts", "tap"]
             }
         ]
     },
