@@ -12,7 +12,7 @@
                 "pages": ["streams", "fields", "field-decorators", "entries", "repositories", "criteria", "sources-and-adapters", "validation"]
             },
             {
-                "label": "Runtime",
+                "label": "Runtime (planned)",
                 "pages": ["routes", "authorization", "caching", "views-and-includes", "assets", "images"]
             },
             {
