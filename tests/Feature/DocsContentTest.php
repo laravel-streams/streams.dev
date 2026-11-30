@@ -610,6 +610,40 @@ class DocsContentTest extends TestCase
             ->assertDontSee('Core, API, and SDK declare PHP', false);
     }
 
+    public function test_ui_docs_tell_a_fresh_app_to_build_the_assets(): void
+    {
+        $body = $this->pages()['docs/packages/ui/installation']['body'];
+
+        // The panel layout calls @vite(), so an app that never built a bundle 500s
+        // on every panel page. The install page is the first page an onboarding
+        // developer reads, so it has to carry the build step.
+        $this->assertStringContainsString('## Build the frontend assets', $body);
+        $this->assertStringContainsString('npm install && npm run build', $body);
+        $this->assertStringContainsString("@vite(['resources/js/app.js'])", $body);
+        $this->assertStringContainsString("build: { manifest: 'manifest.json' }", $body);
+        $this->assertStringContainsString('not Vite\'s default', $body);
+        $this->assertStringContainsString(
+            'Publishing is optional, and it is only ever about markup.',
+            $body
+        );
+
+        $quickStart = $this->pages()['docs/packages/ui/quick-start']['body'];
+
+        $this->assertStringContainsString('## 4. Build the frontend assets', $quickStart);
+        $this->assertStringContainsString('npm install && npm run build', $quickStart);
+
+        $this->get('/docs/ui/installation')
+            ->assertOk()
+            ->assertSee('Build the frontend assets', false)
+            ->assertSee('npm install', false)
+            ->assertSee('public/build/manifest.json', false)
+            ->assertSee('vendor:publish --tag=ui', false);
+
+        $this->get('/docs/ui/quick-start')
+            ->assertOk()
+            ->assertSee('Build the frontend assets', false);
+    }
+
     public function test_package_nav_points_at_package_files()
     {
         foreach (DocsNav::packages() as $name => $package) {

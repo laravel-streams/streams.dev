@@ -269,9 +269,12 @@
         "status": "implemented",
         "proof": [
             "streams-ui@3a30c8676df7815804a31cf5388b8fee80cdb541:src/UiServiceProvider.php",
-            "streams-ui@3a30c8676df7815804a31cf5388b8fee80cdb541:composer.json"
+            "streams-ui@3a30c8676df7815804a31cf5388b8fee80cdb541:composer.json",
+            "streams-ui@916baa2de17f6e2bbf174c9c216d3e07f04e5bc9:resources/views/layouts/partials/head.blade.php",
+            "streams-ui@916baa2de17f6e2bbf174c9c216d3e07f04e5bc9:src/UiServiceProvider.php",
+            "streams.dev@3a7f7f8ee00eaaff66880726024dc703e560601b:vite.config.js"
         ],
-        "finding": "Panel facade, publish tags and persistent middleware are registered."
+        "finding": "Panel facade, publish tags and persistent middleware are registered. head.blade.php calls @vite(['resources/js/app.js']), so a fresh app returns HTTP 500 on panel pages until the app itself builds public/build/manifest.json; the ui tag publishes views (markup overrides) only."
     },
     {
         "page": "docs/packages/ui/quick-start.md",
@@ -280,9 +283,10 @@
         "status": "partial",
         "proof": [
             "streams-ui@3a30c8676df7815804a31cf5388b8fee80cdb541:src/Resources/Concerns/HasRoutes.php",
-            "streams-ui@3a30c8676df7815804a31cf5388b8fee80cdb541:src/Livewire/Pages/Concerns/HasResource.php"
+            "streams-ui@3a30c8676df7815804a31cf5388b8fee80cdb541:src/Livewire/Pages/Concerns/HasResource.php",
+            "streams-ui@916baa2de17f6e2bbf174c9c216d3e07f04e5bc9:resources/views/layouts/partials/head.blade.php"
         ],
-        "finding": "PostResource defaults to post-resource slug, not posts; generic CRUD pages need subclasses bound to the resource."
+        "finding": "PostResource defaults to post-resource slug, not posts; generic CRUD pages need subclasses bound to the resource. The walkthrough also needs the app's own built Vite manifest before any panel page renders."
     },
     {
         "page": "docs/packages/ui/architecture.md",

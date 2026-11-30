@@ -87,9 +87,20 @@ UI::panel(
 );
 ```
 
-## 4. Visit the panel
+## 4. Build the frontend assets
 
-Open `/admin/posts` (resource slug derived from class name).
+The panel layout calls `@vite(['resources/js/app.js'])`, so the app bundle has to
+exist before a panel page renders:
+
+```bash
+npm install && npm run build
+```
+
+## 5. Visit the panel
+
+Open `/admin/posts` (resource slug derived from class name). Panel pages return
+HTTP 500 until `public/build/manifest.json` exists, or `npm run dev` is serving
+the assets. See [Installation](/docs/ui/installation).
 
 ## Related
 
