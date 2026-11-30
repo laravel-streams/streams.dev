@@ -6,7 +6,7 @@ section: packages
 package: core
 order: 90
 tags: [core, authorization]
-status: implemented
+status: shipped
 tracking_task: 255
 ---
 
