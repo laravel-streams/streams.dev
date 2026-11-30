@@ -309,6 +309,35 @@ class DocsSyncGuardsTest extends TestCase
         $this->assertFileContainsString('Site actions prose.', $root.'/site/core/actions.md');
     }
 
+    public function test_a_second_pull_of_the_same_checkout_has_nothing_left_to_copy(): void
+    {
+        $root = $this->fixture();
+
+        // Committed, because a second pull that found the first one's work
+        // uncommitted would be refused by the cleanliness gate before it got to
+        // the point of this test.
+        $this->sync(['direction' => 'pull', 'package' => 'core', '--commit' => true, '--skip-lint' => true]);
+
+        // The first pass is what a sync is for. The second is what proves it did
+        // not leave the two trees in a state only it could produce: a sync that
+        // never converges keeps rewriting files nobody changed. The plan is what
+        // shows it — no page left to copy, and the page only this site wrote
+        // still reported as kept rather than quietly removed.
+        $before = (string) file_get_contents($root.'/site/core/policies.md');
+
+        $this->sync(['direction' => 'pull', 'package' => 'core']);
+
+        $this->assertStringNotContainsString('copy ', $this->output);
+        $this->assertStringContainsString('keep authorization.md', $this->output);
+        $this->assertSame($before, (string) file_get_contents($root.'/site/core/policies.md'));
+
+        // And converging did not leak: prose came from the package, governance
+        // stayed with this site.
+        $this->assertStringContainsString('Package prose for policies.', $before);
+        $this->assertStringContainsString('status: partial', $before);
+        $this->assertStringContainsString('tracking_task: 255', $before);
+    }
+
     protected function sync(array $arguments, int $expect = 0): void
     {
         $code = Artisan::call('docs:sync', $arguments);
