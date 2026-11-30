@@ -123,6 +123,7 @@ The visual design is signed off. **Do not change colours, spacing, sizing, type,
 - A docs URL with `.md` returns `text/markdown`. An unknown addon such as `/addons/no-such/package` must return 404, not 500.
 - After CSS or JS changes, run `npm run build` and commit `public/build` with the change.
 - Keep `php artisan test` and `npm run test:js` green. Add a feature test for new routes or pages.
+- CI (`.github/workflows/ci.yml`, job "PHP test suite") runs the whole `php artisan test` suite on PHP 8.2 on every push to `master` and on every pull request, so a failing test blocks the branch. That includes the docs governance suites: `DocsContentTest` (frontmatter and content rules), `DocsRegistryTest` (registry rows against frontmatter and proof), and `DocsNavStatusTest` (a `docs/nav.json` group heading that names a status against the audit). It installs with `composer install` and deliberately **not** `--prefer-dist`: `DocsContentTest` proves the locked Core commit is an ancestor of Core's `2.0` branch from `vendor/streams/core/.git`, and a dist install has no `.git` there. `npm run test:js` is **not** gated by CI yet — run it yourself until it is.
 - Commits: small, imperative subject lines ("Add ...", "Fix ..."). Do not commit `.env`, `vendor/`, `node_modules/`, `composer.local.*`, or local briefing files (`DOSSIER.md`, `.dossier/`, `TRACK_BRIEF.md`, `TRACK_REPORT.md`, `INTEGRATION_REPORT.md`).
 
 ## Guided tour (offer this to a newcomer)
