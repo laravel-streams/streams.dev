@@ -22,6 +22,12 @@ use Throwable;
  * The command does not delete in either direction. A page missing from one side
  * means nobody wrote it there, which is not evidence that anyone meant to
  * remove it, and both directions have destroyed wired-up pages that way.
+ *
+ * Packages are applied one after another, not as one transaction. When a later
+ * package refuses, the earlier ones stay applied and stay committed, so the
+ * error for that run names what it already applied and confines its reassurance
+ * to the package that refused. Nothing in this file may promise that a failed
+ * run wrote nothing, because on the default invocation that is not true.
  */
 class SyncDocs extends Command
 {
@@ -60,20 +66,72 @@ class SyncDocs extends Command
             return self::FAILURE;
         }
 
+        /**
+         * Packages this run has already applied, in the order it applied them,
+         * as name => what actually happened to it. A failure has to be reported
+         * against this ledger: the loop does not roll anything back, and an
+         * earlier package may be sitting in a commit by the time a later one
+         * refuses.
+         *
+         * @var array<string, string>
+         */
+        $applied = [];
+
         foreach ($names as $name) {
             try {
-                $this->syncPackage($direction, $name);
+                $effect = $this->syncPackage($direction, $name);
             } catch (Throwable $exception) {
-                $this->error($exception->getMessage());
+                $this->error($this->failure($applied, $exception->getMessage()));
 
                 return self::FAILURE;
+            }
+
+            if ($effect['written']) {
+                $applied[$name] = $effect['committed'] ? 'written and committed' : 'written';
             }
         }
 
         return self::SUCCESS;
     }
 
-    protected function syncPackage(string $direction, string $package): void
+    /**
+     * The message for a package this run failed on.
+     *
+     * A refusal says what it did not do, and that is only ever true about the
+     * package it names — each refusal carries that scope in its own last line.
+     * Which packages this run *did* apply is knowledge the loop has and
+     * outbound() does not, so it is appended here, as the last line the operator
+     * reads. An empty ledger is the only case where the run genuinely wrote
+     * nothing at all, and that is the case where no extra line is added.
+     *
+     * @param  array<string, string>  $applied  package => what this run did to it
+     */
+    protected function failure(array $applied, string $message): string
+    {
+        if ($applied === []) {
+            return $message;
+        }
+
+        $ledger = [];
+
+        foreach ($applied as $name => $effect) {
+            $ledger[] = $name.' ('.$effect.')';
+        }
+
+        return $message.PHP_EOL
+            .'  Applied earlier in this run: '.implode(', ', $ledger).'. Those changes stand.';
+    }
+
+    /**
+     * Sync one package, and report what that call actually changed.
+     *
+     * The caller keeps a ledger of these so a refusal on a later package can say
+     * what the run already applied. A dry run writes nothing and so can never
+     * appear in that ledger.
+     *
+     * @return array{written: bool, committed: bool}
+     */
+    protected function syncPackage(string $direction, string $package): array
     {
         $checkout = PackageDocs::checkout($package);
         $site = PackageDocs::siteDirectory($package);
@@ -103,12 +161,14 @@ class SyncDocs extends Command
         }
 
         if ($this->option('dry-run')) {
-            return;
+            return ['written' => false, 'committed' => false];
         }
 
         if (! is_dir($to) && ! mkdir($to, 0755, true) && ! is_dir($to)) {
             throw new RuntimeException("Could not create {$to}.");
         }
+
+        $written = 0;
 
         foreach ($plan['copy'] as $id) {
             $markdown = $this->outbound($direction, $package, $from.'/'.$id.'.md', $to.'/'.$id.'.md');
@@ -116,11 +176,15 @@ class SyncDocs extends Command
             if (file_put_contents($to.'/'.$id.'.md', $markdown) === false) {
                 throw new RuntimeException("Could not write {$to}/{$id}.md.");
             }
+
+            $written++;
         }
 
-        if ($this->option('commit')) {
-            $this->commit($direction, $checkout, $package);
-        }
+        $committed = $this->option('commit')
+            ? $this->commit($direction, $checkout, $package)
+            : false;
+
+        return ['written' => $written > 0, 'committed' => $committed];
     }
 
     /**
@@ -134,7 +198,10 @@ class SyncDocs extends Command
      * an audited field's name.
      *
      * This runs while planning as well as while writing, so a page it would
-     * refuse lands the refusal before anything has been written anywhere.
+     * refuse is refused before that package has written anything. It does not
+     * follow that the run wrote nothing: the packages before this one are
+     * already applied, and only handle() knows that. Each message therefore says
+     * which package nothing was written for, and never more than that.
      */
     protected function outbound(string $direction, string $package, string $source, string $destination): string
     {
@@ -153,7 +220,7 @@ class SyncDocs extends Command
                 '  docs:sync will not invent a status: someone who has checked the feature sets status,',
                 '  tracking_task and editorial_status on the site page by hand.',
                 '  Add the page, its docs/nav.json entry and its docs/registry.json row in one commit,',
-                '  then sync again. Nothing was written.',
+                '  then sync again. Nothing was written for '.$package.'.',
             ]));
         }
 
@@ -165,7 +232,7 @@ class SyncDocs extends Command
                 "pull {$package} refuses: {$id}.md arrives with no YAML frontmatter, so the governance of the",
                 "  page here has nowhere to go: {$destination}.",
                 '  Give that page a frontmatter block where it is written, then sync again.',
-                '  Nothing was written.',
+                '  Nothing was written for '.$package.'.',
             ]));
         }
 
@@ -177,7 +244,7 @@ class SyncDocs extends Command
                     ' and the page here has no value to restore it from.',
                 "  {$destination} has no such line to put back.",
                 '  Set '.implode(' and ', $unanswered).' on the site page yourself. docs:sync copies prose,',
-                '  it does not certify it. Nothing was written.',
+                '  it does not certify it. Nothing was written for '.$package.'.',
             ]));
         }
 
@@ -225,8 +292,8 @@ class SyncDocs extends Command
             $target = $to.'/'.$id.'.md';
 
             // outbound() first, on purpose: it is what refuses a page with no
-            // destination to restore governance from, and the plan has to fail
-            // before a single file has been written.
+            // destination to restore governance from, and this package's plan
+            // has to fail before a single one of its files has been written.
             $outbound = $this->outbound($direction, $package, $path, $target);
 
             if (! is_file($target) || $this->read($target) !== $outbound) {
@@ -255,7 +322,13 @@ class SyncDocs extends Command
         return $files;
     }
 
-    protected function commit(string $direction, string $checkout, string $package): void
+    /**
+     * Commit the synced markdown, and report whether a commit was made: the
+     * ledger in handle() distinguishes a package whose files were written from
+     * one whose files were also committed, because only the second is already
+     * in a repository's history when a later package refuses.
+     */
+    protected function commit(string $direction, string $checkout, string $package): bool
     {
         $directory = $direction === 'push'
             ? $checkout.'/docs'
@@ -273,7 +346,7 @@ class SyncDocs extends Command
         if ($staged->getExitCode() === 0) {
             $this->line('  nothing to commit');
 
-            return;
+            return false;
         }
 
         $message = $direction === 'push'
@@ -289,5 +362,7 @@ class SyncDocs extends Command
             $push->mustRun();
             $this->line('  pushed');
         }
+
+        return true;
     }
 }
