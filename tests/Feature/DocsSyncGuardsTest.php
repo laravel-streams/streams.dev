@@ -1,0 +1,483 @@
+<?php
+
+namespace Tests\Feature;
+
+use Illuminate\Support\Facades\Artisan;
+use Symfony\Component\Process\Process;
+use Tests\TestCase;
+
+/**
+ * The pre-flight gates around docs:sync, and what they refuse.
+ *
+ * tests/Feature/DocsSyncTest.php covers where prose and governance go. This file
+ * covers the other question: whether a sync may run at all. Each case here
+ * exists because a sync did damage without it — a pull that read a checkout two
+ * commits behind its branch and reported zero deletes while it overwrote newer
+ * site prose, a bare push that wrote into every package repository, a page that
+ * arrived without the frontmatter this site needs and was found by a red suite
+ * after the commit had already been made.
+ *
+ * The freshness gate needs a remote, so the fixtures here build one. Every case
+ * runs against temp directories; nothing here touches a real package repository.
+ */
+class DocsSyncGuardsTest extends TestCase
+{
+    /** @var list<string> */
+    protected array $fixtures = [];
+
+    protected string $output = '';
+
+    /**
+     * A page as the package writes it: prose, and the seven descriptive keys it
+     * owns. No governance key, because that is not this corpus's to claim.
+     */
+    protected function packagePage(string $title, string $id): string
+    {
+        return <<<MD
+            ---
+            title: {$title}
+            nav_title: {$title}
+            description: How {$id} works.
+            section: packages
+            package: core
+            order: 4
+            tags:
+                - core
+            ---
+
+            Package prose for {$id}.
+            MD;
+    }
+
+    protected function tearDown(): void
+    {
+        putenv('STREAMS_DOCS_ROOT');
+        putenv('STREAMS_CORE_PATH');
+        unset($_ENV['STREAMS_DOCS_ROOT'], $_ENV['STREAMS_CORE_PATH']);
+
+        foreach ($this->fixtures as $path) {
+            $this->removeTree($path);
+        }
+
+        parent::tearDown();
+    }
+
+    public function test_a_pull_reads_a_checkout_that_is_exactly_its_upstream(): void
+    {
+        $root = $this->fixture();
+
+        $this->sync(['direction' => 'pull', 'package' => 'core']);
+
+        $this->assertStringContainsString('PULL core', $this->output);
+        $this->assertFileContainsString('Package prose for policies.', $root.'/site/core/policies.md');
+
+        // A page only this site wrote is reported and untouched, not deleted.
+        $this->assertStringContainsString('keep authorization.md', $this->output);
+        $this->assertFileExists($root.'/site/core/authorization.md');
+    }
+
+    public function test_a_pull_refuses_a_checkout_behind_its_upstream_and_names_both_commits(): void
+    {
+        $root = $this->fixture();
+
+        // The site is current and the package moves under it: exactly the state
+        // that used to read as a clean no-op while it copied stale prose in.
+        $this->advanceOrigin($root, 'package moves on');
+
+        $local = $this->commitOf($root.'/repo', 'HEAD');
+        $remote = $this->commitOf($root.'/repo', 'origin/2.0');
+
+        $this->sync(['direction' => 'pull', 'package' => 'core'], expect: 1);
+
+        $this->assertStringContainsString($local, $this->output);
+        $this->assertStringContainsString($remote, $this->output);
+        $this->assertStringContainsString('0 ahead, 1 behind', $this->output);
+        $this->assertStringNotContainsString('PULL core', $this->output);
+
+        // Refused before the write, so the site still holds its own prose.
+        $this->assertFileContainsString('Site policy prose.', $root.'/site/core/policies.md');
+    }
+
+    public function test_a_freshness_check_that_cannot_reach_origin_is_a_refusal_not_a_pass(): void
+    {
+        $root = $this->fixture();
+
+        // The remote is moved out from under the checkout. A gate that could not
+        // run used to count the same as a gate that passed.
+        rename($root.'/origin', $root.'/origin-moved');
+
+        $this->sync(['direction' => 'pull', 'package' => 'core'], expect: 1);
+
+        $this->assertStringContainsString('Could not fetch origin', $this->output);
+        $this->assertFileContainsString('Site policy prose.', $root.'/site/core/policies.md');
+    }
+
+    public function test_a_pull_names_every_page_missing_a_descriptive_key_in_one_pass(): void
+    {
+        $root = $this->fixture();
+
+        file_put_contents($root.'/repo/docs/policies.md', <<<'MD'
+            ---
+            title: Policies
+            nav_title: Policies
+            section: packages
+            ---
+
+            Package prose for policies.
+            MD);
+
+        file_put_contents($root.'/repo/docs/actions.md', <<<'MD'
+            ---
+            title: Actions
+            description: What actions do.
+            ---
+
+            Package prose for actions.
+            MD);
+
+        $this->commitAndSyncOrigin($root);
+
+        $this->sync(['direction' => 'pull', 'package' => 'core'], expect: 1);
+
+        $this->assertStringContainsString('2 page(s)', $this->output);
+        $this->assertStringContainsString('policies.md is missing description, package, order, tags', $this->output);
+        $this->assertStringContainsString('actions.md is missing nav_title, section, package, order, tags', $this->output);
+
+        // The three governance keys are not asked of this corpus: this site sets
+        // them, so a package page cannot be required to know them.
+        $this->assertStringNotContainsString('status, tracking_task', $this->output);
+
+        // Nothing was written, and --commit never got the chance to run.
+        $this->assertFileContainsString('Site policy prose.', $root.'/site/core/policies.md');
+        $this->assertFileContainsString('Site actions prose.', $root.'/site/core/actions.md');
+    }
+
+    public function test_a_package_page_carrying_its_own_status_is_not_refused_for_it(): void
+    {
+        $root = $this->fixture();
+
+        // The real package corpus looks like this: seven descriptive keys plus a
+        // readiness marker of its own. That line is the package's opinion, not a
+        // field this sync may demand or honour.
+        file_put_contents(
+            $root.'/repo/docs/policies.md',
+            str_replace('tags:', 'status: ready'.PHP_EOL.'tags:', $this->packagePage('Policies', 'policies')).PHP_EOL
+        );
+
+        $this->commitAndSyncOrigin($root);
+
+        $this->sync(['direction' => 'pull', 'package' => 'core']);
+
+        $site = (string) file_get_contents($root.'/site/core/policies.md');
+
+        $this->assertStringContainsString('Package prose for policies.', $site);
+        $this->assertStringNotContainsString('ready', $site);
+        $this->assertStringContainsString('status: partial', $site);
+    }
+
+    public function test_force_buys_the_frontmatter_gate_and_nothing_else(): void
+    {
+        $root = $this->fixture();
+
+        file_put_contents($root.'/repo/docs/policies.md', <<<'MD'
+            ---
+            title: Policies
+            nav_title: Policies
+            section: packages
+            ---
+
+            Package prose for policies.
+            MD);
+
+        $this->commitAndSyncOrigin($root);
+
+        $this->sync(['direction' => 'pull', 'package' => 'core'], expect: 1);
+
+        $this->sync(['direction' => 'pull', 'package' => 'core', '--force' => true]);
+
+        $this->assertStringContainsString('--force: copying them as they are', $this->output);
+        $this->assertFileContainsString('Package prose for policies.', $root.'/site/core/policies.md');
+
+        // And the same --force does not buy a checkout that has moved.
+        $this->advanceOrigin($root, 'package moves on');
+
+        $this->sync(['direction' => 'pull', 'package' => 'core', '--force' => true], expect: 1);
+
+        $this->assertStringContainsString('behind', $this->output);
+    }
+
+    public function test_a_push_names_the_package_it_is_pushing_to(): void
+    {
+        $root = $this->fixture();
+
+        $this->sync(['direction' => 'push'], expect: 1);
+
+        $this->assertStringContainsString('docs:sync push <package>', $this->output);
+
+        $this->assertFileContainsString('Package prose for policies.', $root.'/repo/docs/policies.md');
+        $this->assertFileDoesNotExist($root.'/repo/docs/authorization.md');
+    }
+
+    public function test_a_push_of_one_page_still_names_the_package(): void
+    {
+        $this->fixture();
+
+        $this->sync(['direction' => 'push', '--page' => 'policies'], expect: 1);
+
+        $this->assertStringContainsString('docs:sync push <package>', $this->output);
+    }
+
+    public function test_a_check_that_disagrees_with_a_pull_puts_the_tree_back(): void
+    {
+        $root = $this->fixture();
+
+        $dirty = $this->porcelain($root.'/site');
+
+        $this->sync([
+            'direction' => 'pull',
+            'package' => 'core',
+            '--lint' => true,
+            '--commit' => true,
+            '--lint-command' => 'grep -q unverified '.escapeshellarg($root.'/site/core/policies.md'),
+        ], expect: 1);
+
+        $this->assertStringContainsString('docs checks failed', $this->output);
+
+        // Every page the pull moved is back as it was, the commit it was about to
+        // make was not made, and the tree is exactly what it was beforehand.
+        $this->assertFileContainsString('Site policy prose.', $root.'/site/core/policies.md');
+        $this->assertFileContainsString('Site actions prose.', $root.'/site/core/actions.md');
+        $this->assertSame($dirty, $this->porcelain($root.'/site'));
+        $this->assertStringNotContainsString('Sync core docs', $this->git($root.'/site', 'log', '--format=%s'));
+    }
+
+    public function test_a_pull_whose_check_passes_writes_and_commits(): void
+    {
+        $root = $this->fixture();
+
+        $this->sync([
+            'direction' => 'pull',
+            'package' => 'core',
+            '--lint' => true,
+            '--commit' => true,
+            '--lint-command' => 'test -f '.escapeshellarg($root.'/site/core/policies.md'),
+        ]);
+
+        $this->assertStringContainsString('check passed', $this->output);
+        $this->assertStringContainsString('committed', $this->output);
+        $this->assertStringContainsString('Sync core docs', $this->git($root.'/site', 'log', '--format=%s'));
+    }
+
+    public function test_a_check_that_never_reports_is_a_refusal_not_a_pass(): void
+    {
+        $root = $this->fixture();
+
+        $this->sync([
+            'direction' => 'pull',
+            'package' => 'core',
+            '--lint' => true,
+            '--commit' => true,
+            '--lint-command' => 'sleep 5',
+            '--lint-timeout' => '1',
+        ], expect: 1);
+
+        $this->assertStringContainsString('The check did not report', $this->output);
+
+        // Silence bought nothing: no write stood, and certainly no commit.
+        $this->assertFileContainsString('Site policy prose.', $root.'/site/core/policies.md');
+        $this->assertStringNotContainsString('Sync core docs', $this->git($root.'/site', 'log', '--format=%s'));
+    }
+
+    public function test_skipping_the_check_says_so(): void
+    {
+        $root = $this->fixture();
+
+        $this->sync(['direction' => 'pull', 'package' => 'core', '--skip-lint' => true]);
+
+        $this->assertStringContainsString('--skip-lint', $this->output);
+        $this->assertFileContainsString('Package prose for policies.', $root.'/site/core/policies.md');
+    }
+
+    public function test_a_dry_run_writes_nothing_even_when_everything_passes(): void
+    {
+        $root = $this->fixture();
+
+        $this->sync(['direction' => 'pull', 'package' => 'core', '--dry-run' => true]);
+
+        $this->assertStringContainsString('copy policies.md', $this->output);
+        $this->assertFileContainsString('Site policy prose.', $root.'/site/core/policies.md');
+        $this->assertFileContainsString('Site actions prose.', $root.'/site/core/actions.md');
+    }
+
+    protected function sync(array $arguments, int $expect = 0): void
+    {
+        $code = Artisan::call('docs:sync', $arguments);
+
+        $this->output = Artisan::output();
+
+        $this->assertSame($expect, $code, 'docs:sync said:'.PHP_EOL.$this->output);
+    }
+
+    /**
+     * Site tree plus a package repository on its own origin, sitting exactly on
+     * its upstream until a test moves one side. The package page starts ahead of
+     * the site's so that a passing pull has something to copy.
+     */
+    protected function fixture(): string
+    {
+        $root = sys_get_temp_dir().'/streams-docs-guards-'.bin2hex(random_bytes(4));
+
+        mkdir($root.'/site/core', 0777, true);
+        mkdir($root.'/repo/docs', 0777, true);
+
+        file_put_contents($root.'/site/core/policies.md', <<<'MD'
+            ---
+            title: Policies
+            status: partial
+            nav_title: Policies
+            description: What streams.dev has verified about policies.
+            tracking_task: 255
+            section: packages
+            package: core
+            order: 4
+            tags:
+                - policies
+            editorial_status: reviewed
+            ---
+
+            Site policy prose.
+            MD);
+
+        file_put_contents($root.'/site/core/actions.md', <<<'MD'
+            ---
+            title: Actions
+            status: implemented
+            nav_title: Actions
+            description: What streams.dev has verified about actions.
+            tracking_task: 257
+            section: packages
+            package: core
+            order: 6
+            tags:
+                - actions
+            editorial_status: reviewed
+            ---
+
+            Site actions prose.
+            MD);
+
+        file_put_contents($root.'/site/core/authorization.md', <<<'MD'
+            ---
+            title: Authorization
+            status: implemented
+            nav_title: Authorization
+            description: Who may do what.
+            section: packages
+            package: core
+            order: 9
+            tags:
+                - authorization
+            editorial_status: reviewed
+            ---
+
+            A page only this site wrote, wired into nav and registry.
+            MD);
+
+        file_put_contents($root.'/repo/docs/policies.md', $this->packagePage('Policies', 'policies').PHP_EOL);
+
+        $this->gitInit($root.'/site', 'main', 'Site page');
+        mkdir($root.'/origin', 0777, true);
+        $this->git($root.'/origin', 'init', '-q', '--bare', '.');
+        $this->gitInit($root.'/repo', '2.0', 'Package page');
+        $this->git($root.'/repo', 'remote', 'add', 'origin', $root.'/origin');
+        $this->git($root.'/repo', 'push', '-q', '-u', 'origin', '2.0');
+
+        putenv('STREAMS_DOCS_ROOT='.$root.'/site');
+        putenv('STREAMS_CORE_PATH='.$root.'/repo');
+
+        $this->fixtures[] = $root;
+
+        return $root;
+    }
+
+    /**
+     * Commit what a test wrote into the package docs and push it, so the checkout
+     * and its upstream stay equal.
+     */
+    protected function commitAndSyncOrigin(string $root): void
+    {
+        $this->git($root.'/repo', 'add', '.');
+        $this->git($root.'/repo', 'commit', '-q', '-m', 'package edits docs');
+        $this->git($root.'/repo', 'push', '-q', '-u', 'origin', '2.0');
+    }
+
+    /**
+     * Move origin ahead while the checkout stands still. This is the shape of
+     * every stale-checkout accident: nothing local looks wrong.
+     */
+    protected function advanceOrigin(string $root, string $message): void
+    {
+        $this->git($root.'/repo', 'commit', '-q', '--allow-empty', '-m', $message);
+        $this->git($root.'/repo', 'push', '-q', 'origin', '2.0');
+        $this->git($root.'/repo', 'reset', '-q', '--hard', 'HEAD~1');
+    }
+
+    protected function commitOf(string $directory, string $revision): string
+    {
+        return trim($this->git($directory, 'rev-parse', $revision));
+    }
+
+    /** The working tree of a fixture repository, as porcelain. */
+    protected function porcelain(string $directory): string
+    {
+        return trim($this->git($directory, 'status', '--porcelain'));
+    }
+
+    protected function assertFileContainsString(string $expected, string $path): void
+    {
+        $this->assertStringContainsString($expected, (string) file_get_contents($path), $path.' did not hold '.$expected);
+    }
+
+    protected function gitInit(string $directory, string $branch, string $message): void
+    {
+        $this->git($directory, 'init', '-q', '-b', $branch, '.');
+        $this->git($directory, 'config', 'user.email', 'docs-sync@example.com');
+        $this->git($directory, 'config', 'user.name', 'Docs Sync Test');
+        $this->git($directory, 'add', '.');
+        $this->git($directory, 'commit', '-q', '-m', $message);
+    }
+
+    /**
+     * Run git in a fixture directory and fail loudly with its output, because a
+     * fixture that half-built is worse than a test that never ran.
+     */
+    protected function git(string $directory, string ...$arguments): string
+    {
+        $process = new Process(array_merge(['git'], $arguments), $directory);
+        $process->run();
+
+        $output = $process->getOutput().$process->getErrorOutput();
+
+        $this->assertSame(0, $process->getExitCode(), 'git '.implode(' ', $arguments).':'.PHP_EOL.$output);
+
+        return $output;
+    }
+
+    protected function removeTree(string $path): void
+    {
+        if (! is_dir($path)) {
+            return;
+        }
+
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+
+        foreach ($items as $item) {
+            $item->isDir() ? rmdir($item->getPathname()) : unlink($item->getPathname());
+        }
+
+        rmdir($path);
+    }
+}
