@@ -34,22 +34,22 @@ jobs:
         run: php artisan test --list-tests
       - name: Run the PHP suite
         run: php artisan test --testdox --log-junit=php-junit.xml
-      - name: List the JS tests this gate runs
-        # npm runs this script through sh, so the shell expands the glob and node only
-        # ever receives concrete file paths. Printing the expansion shows what the gate
-        # covers, and fails the job if the glob ever matches nothing.
-        run: |
-          node --version
-          ls -1 tests/js/*.test.mjs
       - name: Run the JS suite
         # AGENTS.md asks for `php artisan test` and `npm run test:js` to stay green;
         # only the PHP half was in CI. No npm install: these are node:test tests over
         # a plain ES module, and they pass in a checkout with no node_modules at all.
+        # The step runs scripts/js-gate.sh rather than `npm run test:js` directly,
+        # because that command's exit code cannot report an empty suite: npm hands the
+        # script to sh, sh expands `tests/js/*.test.mjs`, node exits 0 when the pattern
+        # matches nothing, and a .test.mjs left with no assertions in it still reports
+        # one passing test. The gate prints the node version and the files it found,
+        # runs the same command, and fails on zero discovery or a pass count below its
+        # floor. tests/Unit/CiJsGateTest.php keeps this step on the gate script.
         # if: always() so a red PHP run still reports the JS result instead of hiding
         # it behind the earlier failure. The job is red either way; this just means you
         # see both failures in one run.
         if: always()
-        run: npm run test:js
+        run: bash scripts/js-gate.sh
       - name: Attach test output
         if: always()
         uses: actions/upload-artifact@v4
