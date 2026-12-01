@@ -57,7 +57,19 @@ set -u
 # deletion of a test has to pass through, and CIjsGateTest fails the PHP suite if
 # this number exceeds the test declarations on disk. Raise it as tests are added
 # if you want them guarded too; nothing here goes red when tests are added.
-MIN_JS_PASSES="${MIN_JS_PASSES:-3}"
+#
+# WHY THIS IS A LITERAL AND NOT "${MIN_JS_PASSES:-3}"
+#
+# An env-readable floor is a floor the workflow can turn off. Measured with the
+# indirection in place: adding `env: MIN_JS_PASSES: "0"` to the JS step (at step,
+# job or workflow level — all three work) made this gate report
+# `tests 3 / pass 0 / skipped 3` and EXIT 0, while tests/Unit/CiJsGateTest.php
+# stayed green, because the guard read the *default* literal out of this file and
+# never saw the value actually in force. The floor is the one number the gate is
+# not allowed to be told, so it is assigned unconditionally: an inherited
+# MIN_JS_PASSES is ignored on purpose, and changing the floor means editing this
+# line in the open, where the guard can compare it against the suite.
+MIN_JS_PASSES=3
 
 echo "node: $(node --version)"
 
