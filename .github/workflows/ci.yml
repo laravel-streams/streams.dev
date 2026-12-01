@@ -49,7 +49,7 @@ jobs:
         # it behind the earlier failure. The job is red either way; this just means you
         # see both failures in one run.
         if: always()
-        run: bash scripts/js-gate.sh
+        run: npm --silent run test:js
       - name: Attach test output
         if: always()
         uses: actions/upload-artifact@v4
