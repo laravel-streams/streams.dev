@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use Symfony\Component\Yaml\Yaml;
 use Tests\TestCase;
+use Throwable;
 
 /**
  * Governance guard for what AGENTS.md claims about CI (t_795fca31).
@@ -24,8 +25,14 @@ use Tests\TestCase;
  *  1. ENFORCEMENT STRENGTH. A claim that a failing test blocks a branch or a
  *     merge needs an artifact *in this repository* that provides the block. A
  *     workflow cannot supply one — ci.yml declares what runs, never what a merge
- *     is permitted to do — so the guard looks for protection/settings files
- *     (ENFORCEMENT_SOURCES). None exist, so no unqualified blocking claim may
+ *     is permitted to do — so the guard looks for a protection/settings file
+ *     (ENFORCEMENT_SOURCES) whose CONTENT requires a status check. Presence is
+ *     not content: a labels-only settings.yml, a `protection: false`, or the word
+ *     "protection" inside a comment declares nothing, and crediting it would
+ *     demand a hard-enforcement sentence the repo still does not provide — the
+ *     guard would manufacture the very false guarantee it exists to prevent. Only
+ *     a required status check can make a failing test block a merge, so only that
+ *     is credited. None exists today, so no unqualified blocking claim may
  *     appear. Naming a mechanism is not claiming it is in force: that is why
  *     "required status check" and "branch protection" are NOT veto phrases, and
  *     why a denial is read as a denial, so the file is free to keep stating the
@@ -69,8 +76,185 @@ class AgentsCiClaimsTest extends TestCase
         '.github/branch-protection.json',
     ];
 
-    /** Keys inside such a file whose presence really does block a merge. */
+    /** Keys inside such a file that could carry enforcement; see ::enforcementDeclarations(). */
     protected const ENFORCEMENT_KEYS = ['protection', 'branch_protection', 'required_status_checks', 'required_status_check'];
+
+    /**
+     * Where a protection block lists the checks a merge has to wait for. This is
+     * the narrowest thing that can make "a failing test blocks the merge" true:
+     * protection that requires a review, a signed commit, up-to-date branches or a
+     * linear history still lets a red test through, so it is not credited — see
+     * ENFORCEMENT_AMBIGUOUS.
+     */
+    protected const STATUS_CHECK_LIST_KEYS = ['contexts', 'checks'];
+
+    /**
+     * Documents that declare NO enforcement. Each one was seeded as a real
+     * `.github/settings.yml` in round 1 and made the guard demand a hard-
+     * enforcement sentence from AGENTS.md — on a repo with `protected: false`,
+     * `rulesets: []` and no required status checks, which is how a guard meant to
+     * stop a false guarantee ends up writing one. If any of these is credited as
+     * an artifact, that defect is back.
+     *
+     * @var array<string, string> label => file contents
+     */
+    protected const ENFORCEMENT_NON_DECLARATIONS = [
+        'a labels-only settings file' => <<<'YAML'
+            repository:
+              name: streams.dev
+              description: The website and canonical documentation.
+
+            labels:
+              - name: bug
+                color: d73a4a
+              - name: docs
+                color: 0075ca
+            YAML,
+        'protection switched off' => <<<'YAML'
+            repository:
+              name: streams.dev
+
+            protection: false
+
+            required_status_checks: []
+
+            enforce_admins: false
+            YAML,
+        'the word protection only inside a comment' => <<<'YAML'
+            repository:
+              name: streams.dev
+
+            # protection is deliberately not configured here; see t_a30e83e7
+
+            labels:
+              - name: bug
+                color: d73a4a
+            YAML,
+        'required_status_checks that lists no context' => <<<'YAML'
+            main:
+              protection:
+                required_status_checks:
+                  strict: true
+                  contexts: []
+            YAML,
+        'protection requiring a review, not a check' => <<<'YAML'
+            main:
+              protection:
+                enforce_admins: true
+                required_pull_request_reviews:
+                  required_approving_review_count: 1
+                required_linear_history: true
+            YAML,
+        'protection described in a sentence' => <<<'YAML'
+            repository:
+              protection: see the repository settings on GitHub
+            YAML,
+        'an empty file' => '',
+        'a list, not a mapping' => <<<'YAML'
+            - streams/core
+            - streams/ui
+            YAML,
+    ];
+
+    /**
+     * Documents that DO declare enforcement: every one of them lists a status
+     * check a merge must wait for. If the reader stops crediting these, join 1 can
+     * never see protection land and the enforcement join goes quietly blind.
+     *
+     * @var array<string, array{yaml: string, json?: bool, contexts: list<string>}>
+     */
+    protected const ENFORCEMENT_DECLARATIONS = [
+        'probot-style nested protection' => [
+            'yaml' => <<<'YAML'
+                repository:
+                  name: streams.dev
+
+                branches:
+                  master:
+                    protection:
+                      required_status_checks:
+                        strict: true
+                        contexts:
+                          - PHP test suite
+                      enforce_admins: false
+                YAML,
+            'contexts' => ['PHP test suite'],
+        ],
+        'branch-protection action shape' => [
+            'yaml' => <<<'YAML'
+                master:
+                  protection:
+                    required_status_checks:
+                      contexts:
+                        - PHP test suite
+                        - JS suite
+                YAML,
+            'contexts' => ['PHP test suite', 'JS suite'],
+        ],
+        'a flat required_status_checks list' => [
+            'yaml' => <<<'YAML'
+                required_status_checks:
+                  - PHP test suite
+                YAML,
+            'contexts' => ['PHP test suite'],
+        ],
+        'contexts keyed by check name' => [
+            'yaml' => <<<'YAML'
+                protection:
+                  required_status_checks:
+                    contexts:
+                      PHP test suite: true
+                YAML,
+            'contexts' => ['PHP test suite'],
+        ],
+        'the singular key, in JSON' => [
+            'json' => true,
+            'yaml' => '{"master":{"required_status_check":{"contexts":["PHP test suite"]}}}',
+            'contexts' => ['PHP test suite'],
+        ],
+    ];
+
+    /**
+     * Documents that switch protection on WITHOUT naming a check a merge must wait
+     * for. These are not credited, and that is deliberate: protection requiring a
+     * review, a signature, up-to-date branches or a linear history still lets a red
+     * test merge, so crediting one would demand the hard-enforcement sentence this
+     * card exists to police — the round-1 defect again, one level narrower. It was
+     * measured: with `protection: true` on disk and AGENTS.md untouched, a credit-on
+     * -truthy reader exits 1 saying "so a failing test really does block a merge,
+     * but AGENTS.md never says so".
+     *
+     * They are still REPORTED (see ::enforcementSources()), because a maintainer who
+     * lands real protection in a shape the reader cannot use must be told exactly
+     * what to write, or the guard never notices protection arrived.
+     *
+     * Some of these documents also appear in ENFORCEMENT_NON_DECLARATIONS on
+     * purpose: that const asserts they are NOT CREDITED, this one asserts they are
+     * still REPORTED. Two different properties, so they are asserted separately.
+     *
+     * @var array<string, string> label => file contents
+     */
+    protected const ENFORCEMENT_AMBIGUOUS = [
+        'a bare on-switch' => "protection: true\n",
+        'protection listing only non-check requirements' => <<<'YAML'
+            master:
+              protection:
+                required_status_checks:
+                  strict: true
+                required_pull_request_reviews:
+                  required_approving_review_count: 1
+            YAML,
+        'the narrow key switched on with no list' => <<<'YAML'
+            required_status_checks: true
+            YAML,
+        'a check list that is empty' => <<<'YAML'
+            main:
+              protection:
+                required_status_checks:
+                  strict: true
+                  contexts: []
+            YAML,
+    ];
 
     /**
      * Phrases that assert a hard stop. Each one, plainly read, says something
@@ -92,6 +276,14 @@ class AgentsCiClaimsTest extends TestCase
         '/\benforc(?:e|es|ed|ing)\b[^.;:]{0,20}\b(?:the\s+|that\s+|php\s+|js\s+|whole\s+)*(?:test\s+suite|tests?|suite)\b/i' => 'enforces the test suite',
         '/\benforced\s+by\s+ci\b/i' => 'enforced by CI',
         '/\bci\s+(?:blocks?|block(?:s|ed|ing)?|enforces?|prevents?|stops?|guarantees?|makes\s+sure)\b/i' => 'CI blocks / CI enforces',
+        // Measured gaps (review round 1): each sentence below was seeded into
+        // AGENTS.md and the guard stayed green, because the patterns above only
+        // covered "block"/"prevent"/"enforced by CI" in their verbatim shape.
+        '/\b(?:stop|stops|stopped|stopping|halt|halts|halting|delay|delays|delayed)\b[^.;:]{0,20}\b(?:the\s+|that\s+|a\s+|any\s+|your\s+|our\s+)?merg(?:e|es|ed|ing)\b/i' => 'stops the merge',
+        '/\bmerg(?:e|ing)\b[^.;:]{0,15}\b(?:is|are|stays|remains|was|were|will\s+be|would\s+be)\s*not\s+(?:possible|allowed|permitted|accepted|advised|an\s+option)\b/i' => 'merging is not possible',
+        '/\bmust\b(?![^.;:]{0,15}\b(?:not|never)\b)[^.;:]{0,30}?\bbefore\b[^.;:]{0,25}?\b(?:merg|land)\w*\b/i' => 'must be green before merging or landing',
+        '/\b(?:required|necessary|mandatory)\b[^.;:]{0,25}?\bbefore\b[^.;:]{0,25}?\b(?:merg|land)\w*\b/i' => 'required before merging',
+        '/\benforc(?:e|es|ed|ing)\b[^.;:]{0,25}\b(?:by|in|through|via|from)\s+(?:the\s+|our\s+|both\s+)?(?:ci|github|actions|workflow|workflows|pipeline|job|jobs|runner|runners)\b/i' => 'enforced by / in CI',
     ];
 
     /**
@@ -110,6 +302,12 @@ class AgentsCiClaimsTest extends TestCase
         'The merge is blocked until the suite is green.',
         'The suite must pass before you can merge.',
         'The whole suite is enforced by CI.',
+        'The PHP test suite is enforced in CI.',
+        'A red suite stops the merge.',
+        'Merging is not possible while the suite is red.',
+        'You must have a green suite before merging.',
+        'The suite is required before you can merge.',
+        'Every pull request must be green before it lands.',
     ];
 
     /**
@@ -127,6 +325,13 @@ class AgentsCiClaimsTest extends TestCase
         'Keep php artisan test and npm run test:js green.',
         'It installs with composer install and deliberately not --prefer-dist.',
         'Re-check those three endpoints before calling the gate "enforced"; making it one is a repo-settings decision (required status checks), not something ci.yml can do from inside.',
+        // The widened patterns must still read advice as advice and a denial as a
+        // denial: these use the same verbs ("before", "stops", "green") while
+        // claiming no block, so a red here means the widening overreached.
+        'You should run the whole suite before you merge.',
+        'Nothing stops you from merging a red branch; do not do it.',
+        'Merging is allowed while the suite is red, though you should not.',
+        'A red suite is a signal to fix, not a wall: nothing enforces it in CI.',
     ];
 
     /**
@@ -152,8 +357,30 @@ class AgentsCiClaimsTest extends TestCase
     /** Verbs that state a suite is executed somewhere. */
     protected const GATING_VERB = '/\b(?:gate|gates|gated|gating|run|runs|ran|is run|are run|cover|covers|covered|check|checks|checked|execute|executes|executed|enforce|enforces|enforced)\b/i';
 
-    /** Without one of these in the sentence, nothing is being claimed about CI. */
-    protected const CI_REFERENT = '/\b(?:ci|ci\.yml|github|actions|workflow|workflows|pipeline)\b/i';
+    /**
+     * Without one of these in the sentence, nothing is being claimed about CI.
+     *
+     * `job`, `build`, `runner` and `step` are here because that is how this repo
+     * names its gate: the replacement prose agreed on laravel-streams/streams.dev#71
+     * reads "`npm run test:js` is gated by the same job", and with only
+     * "ci|ci.yml|github|actions|workflow|workflows|pipeline" accepted, that sentence
+     * produced no claim at all — the guard was blind in the maintainers' own wording
+     * (measured, review round 1). Widened by audit, not by taste: against today's
+     * AGENTS.md these nouns add zero
+     * gating claims and zero vocabulary demands. `check`/`checks` are deliberately NOT
+     * referents — they appear in honest prose that claims nothing. Measured by adding
+     * `checks?` to this very regex: the corpus test reddens on
+     * "A failing test reddens that branch's PHP test suite check." read as a claim
+     * that the `php test suite` is gated by a referent called "check".
+     */
+    protected const CI_REFERENT = '/\b(?:ci|ci\.yml|github|actions|workflow|workflows|pipeline|jobs?|builds?|runners?|steps?)\b/i';
+
+    /**
+     * "Gated" asserts a gate all by itself, so a sentence can be about CI without
+     * naming the system ("`npm run test:js` is gated now"). Churn-checked: adds no
+     * new sentence to either join on today's AGENTS.md.
+     */
+    protected const GATING_ADJECTIVE = '/\bgated\b/i';
 
     /**
      * Negators, so the file can keep saying the true negative. Matches contractions
@@ -176,12 +403,23 @@ class AgentsCiClaimsTest extends TestCase
                 $claims
             );
 
+            $present = array_values(array_filter(
+                $this->enforcementSources(),
+                fn (array $source): bool => $source['exists']
+            ));
+
+            $why = $present === []
+                ? 'Measured: none of '.implode(', ', static::ENFORCEMENT_SOURCES).' exists.'
+                : 'Measured: '.implode('; ', array_map(
+                    fn (array $source): string => $source['path'].' '.$source['note'],
+                    $present
+               )).'.';
+
             $this->assertSame(
                 [],
                 $reported,
                 "AGENTS.md claims a failing test blocks a branch or a merge, and this repository provides nothing that blocks anything.\n".
-                'Measured: no enforcement artifact exists among '.implode(', ', static::ENFORCEMENT_SOURCES).', and a workflow cannot '.
-                "provide one — ci.yml declares what runs, not what a merge may do.\n".
+                $why." A workflow cannot provide one either — ci.yml declares what runs, not what a merge may do.\n".
                 'Say what the check does do (it reddens the `PHP test suite` check) and that GitHub will still merge on request. If '.
                 'decision cards t_a30e83e7 / t_dc3533fe have landed required status checks, commit the settings file at one of the '.
                 'paths above so this test can see it — do not delete this guard.'
@@ -195,10 +433,85 @@ class AgentsCiClaimsTest extends TestCase
         foreach ($artifacts as $artifact) {
             $this->assertNotEmpty(
                 $claims,
-                "{$artifact['path']} declares ".implode('/', $artifact['keys']).', so a failing test really does block a merge, '
+                implode('; ', $artifact['declarations'])." in {$artifact['path']}, so a failing test really does block a merge, "
                 ."but AGENTS.md never says so. A reader would still trust the old 'signal, not a wall' wording."
             );
         }
+    }
+
+    public function test_the_enforcement_artifact_reader_credits_content_and_not_file_presence(): void
+    {
+        // Round 1 defect: any file at an ENFORCEMENT_SOURCES path counted as an
+        // enforcement artifact, so a labels-only settings.yml reddened the guard
+        // with "...declares declared, but no protection key, so a failing test
+        // really does block a merge, but AGENTS.md never says so" on a repo whose
+        // master is unprotected. The only way to silence that was to write the
+        // false hard-enforcement claim into AGENTS.md — the guard demanding the
+        // exact fabrication this card was filed to prevent.
+        foreach (static::ENFORCEMENT_NON_DECLARATIONS as $label => $raw) {
+            $decoded = $this->decodeEnforcementSource('.github/settings.yml', $raw);
+
+            $this->assertSame(
+                [],
+                $decoded === null ? [] : $this->enforcementDeclarations($decoded),
+                "the artifact reader credited \"{$label}\" as enforcement. Presence is not content: a benign settings file ".
+                'must not push AGENTS.md toward a claim that a failing test blocks a merge.'
+            );
+        }
+
+        // The half-step case, and the one this round actually caught: a document
+        // that SWITCHES protection on but names no check. Not crediting it is
+        // necessary but not sufficient — if the reader also stays silent about it, a
+        // maintainer who lands real protection in an unreadable shape never learns
+        // what to write, and join 1 keeps believing "signal, not a wall" after the
+        // wall went up. So these must be uncredited AND reported.
+        foreach (static::ENFORCEMENT_AMBIGUOUS as $label => $raw) {
+            $decoded = $this->decodeEnforcementSource('.github/settings.yml', $raw);
+
+            $this->assertNotNull($decoded, "\"{$label}\" did not decode, so neither verdict could be reached");
+
+            $this->assertSame(
+                [],
+                $this->enforcementDeclarations($decoded),
+                "the artifact reader credited \"{$label}\" as enforcement. Protection that names no check a merge waits ".
+                'for still lets a red test merge, so it cannot make a hard-enforcement sentence true.'
+            );
+
+            $this->assertNotSame(
+                [],
+                $this->protectionWithoutChecks($decoded),
+                "the artifact reader had nothing to say about \"{$label}\". Protection is switched on there, and a ".
+                'maintainer needs to be told to name the check, not left guessing why the guard still reads the '.
+                'repo as unguarded.'
+            );
+        }
+
+        foreach (static::ENFORCEMENT_DECLARATIONS as $label => $fixture) {
+            $path = isset($fixture['json']) ? '.github/branch-protection.json' : '.github/settings.yml';
+            $decoded = $this->decodeEnforcementSource($path, $fixture['yaml']);
+
+            $this->assertNotNull($decoded, "\"{$label}\" did not decode, so the guard would never see protection land");
+
+            $declarations = $this->enforcementDeclarations($decoded);
+            $this->assertNotEmpty(
+                $declarations,
+                "\"{$label}\" requires a status check and the reader missed it — join 1 would stay blind when protection lands."
+            );
+
+            foreach ($fixture['contexts'] as $context) {
+                $this->assertStringContainsString(
+                    '"'.$context.'"',
+                    implode(' | ', $declarations),
+                    "\"{$label}\" requires the \"{$context}\" check and the message did not name it."
+                );
+            }
+        }
+
+        // JSON and YAML must not be judged by different rules.
+        $this->assertNull(
+            $this->decodeEnforcementSource('.github/branch-protection.json', '{"protection": [oops}'),
+            'unparseable JSON has to be reported, not credited'
+        );
     }
 
     public function test_the_enforcement_detector_flags_the_false_claim_and_ignores_the_true_ones(): void
@@ -294,6 +607,30 @@ class AgentsCiClaimsTest extends TestCase
         );
         $this->assertSame([], $this->gatedButNotActuallyRun($gated, $phpRun), 'a true claim must not disagree with its own step');
 
+        // The wording this repo actually agreed to (laravel-streams/streams.dev#71,
+        // comment 7300839845): "the same job", never the letters "CI". Round 1
+        // measured this sentence producing no claim at all, so the day someone
+        // deletes the step — the regression the card names — `php artisan test`
+        // would have stayed green. It must now read the claim and disagree.
+        $byJob = $this->suiteClaims([
+            '`npm run test:js` is gated by the same job since 9c5312a, so a failing test reddens it.',
+        ]);
+        $this->assertNotEmpty(
+            $byJob['js suite']['gated'],
+            'the reader cannot read "gated by the same job", so dropping the workflow step would go unguarded'
+        );
+        $this->assertSame(
+            ['js suite'],
+            $this->gatedButNotActuallyRun($byJob, $phpRun),
+            'a suite claimed gated by the job has to disagree with a job that never runs it'
+        );
+        $this->assertSame([], $this->gatedButNotActuallyRun($byJob, $jsRun));
+
+        // "gated" on its own already asserts a gate exists.
+        $bareGated = $this->suiteClaims(['`npm run test:js` is gated now.']);
+        $this->assertNotEmpty($bareGated['js suite']['gated'], 'the reader missed a bare "is gated" claim');
+        $this->assertSame(['js suite'], $this->gatedButNotActuallyRun($bareGated, $phpRun));
+
         // Instructions and advice name suites without claiming anything about CI.
         foreach ([
             'Keep php artisan test and npm run test:js green.',
@@ -367,7 +704,7 @@ class AgentsCiClaimsTest extends TestCase
         // enforcement strength ("nothing on GitHub enforces it") names no suite and is
         // judged by the enforcement join instead.
         foreach ($this->docSentences() as $sentence) {
-            if (! preg_match(static::CI_REFERENT, $sentence)
+            if (! $this->ciScoped($sentence)
                 || ! preg_match('/\bsuites?\b/i', $sentence)
                 || ! preg_match(static::GATING_VERB, $sentence)) {
                 continue;
@@ -467,35 +804,249 @@ class AgentsCiClaimsTest extends TestCase
     }
 
     /**
-     * Enforcement artifacts the repo actually carries.
+     * Enforcement artifacts the repo actually carries: a file at an
+     * ENFORCEMENT_SOURCES path whose parsed content requires a status check.
+     * A file that merely exists is not an artifact — see ENFORCEMENT_NON_DECLARATIONS.
      *
-     * @return list<array{path: string, keys: list<string>}>
+     * @return list<array{path: string, declarations: list<string>}>
      */
     protected function repoEnforcementArtifacts(): array
     {
         $found = [];
 
+        foreach ($this->enforcementSources() as $source) {
+            if ($source['declarations'] !== []) {
+                $found[] = ['path' => $source['path'], 'declarations' => $source['declarations']];
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Every candidate path, decoded and judged, whether or not it enforces — so a
+     * failure message can say what it found instead of only what it did not. A file
+     * that merely exists contributes nothing; so does one that switches protection
+     * on without naming a check. Both are still described, because "not found" has
+     * already sent one reviewer down the wrong path.
+     *
+     * @return list<array{path: string, exists: bool, declarations: list<string>, unprotected: list<string>, note: string}>
+     */
+    protected function enforcementSources(): array
+    {
+        $sources = [];
+
         foreach (static::ENFORCEMENT_SOURCES as $relative) {
             $path = base_path($relative);
 
             if (! is_file($path)) {
+                $sources[] = [
+                    'path' => $relative, 'exists' => false, 'declarations' => [],
+                    'unprotected' => [], 'note' => '',
+                ];
+
                 continue;
             }
 
-            $keys = [];
+            $decoded = $this->decodeEnforcementSource($relative, (string) file_get_contents($path));
 
-            foreach (static::ENFORCEMENT_KEYS as $key) {
-                $haystack = strtolower((string) file_get_contents($path));
+            if ($decoded === null) {
+                $sources[] = [
+                    'path' => $relative,
+                    'exists' => true,
+                    'declarations' => [],
+                    'unprotected' => [],
+                    'note' => 'it is present but is not a readable mapping, so nothing can be credited from it',
+                ];
 
-                if (str_contains($haystack, $key)) {
-                    $keys[] = $key;
+                continue;
+            }
+
+            $read = $this->readEnforcementDocument($decoded);
+
+            $sources[] = [
+                'path' => $relative,
+                'exists' => true,
+                'declarations' => $read['credited'],
+                'unprotected' => $read['unprotected'],
+                'note' => match (true) {
+                    $read['credited'] !== [] => '',
+                    $read['unprotected'] !== [] => 'it switches protection on without naming a check a merge waits '
+                        .'for, so a red test would still merge; name the check (e.g. required_status_checks: '
+                        .'{contexts: [<job name>]}) if a failing test is meant to block a merge',
+                    default => 'it is present but requires no status check, so it cannot block a merge',
+                },
+            ];
+        }
+
+        return $sources;
+    }
+
+    /**
+     * Parse one candidate file. JSON for `.json`, YAML otherwise; anything that
+     * does not parse into a mapping declares nothing (and no tool would apply it
+     * either), so it is reported rather than credited.
+     *
+     * @return array<array-key, mixed>|null
+     */
+    protected function decodeEnforcementSource(string $relative, string $raw): ?array
+    {
+        if (trim($raw) === '') {
+            return null;
+        }
+
+        try {
+            $decoded = str_ends_with(strtolower($relative), '.json')
+                ? json_decode($raw, true, 512, JSON_THROW_ON_ERROR)
+                : Yaml::parse($raw);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * Walk a decoded settings document and split it into what it CREDITS and what it
+     * only SWITCHES ON. Comments cannot reach here — this walks parsed structure,
+     * never raw text — and a `protection: false` or an empty
+     * `required_status_checks` contributes nothing to either list.
+     *
+     * Credited = a path that NAMES at least one check a merge waits for. That is the
+     * only thing that can make "a failing test blocks the merge" true, so it is the
+     * only thing join 1 may demand a sentence about.
+     *
+     * Switched on = protection exists but names no check (a bare `true`, or a block
+     * requiring only reviews/signatures/up-to-date branches). Reported, never
+     * credited: crediting it would manufacture the false guarantee this card files.
+     *
+     * @param  array<array-key, mixed>  $node
+     * @return array{credited: list<string>, unprotected: list<string>}
+     */
+    protected function readEnforcementDocument(array $node, string $trail = ''): array
+    {
+        $credited = [];
+        $unprotected = [];
+
+        foreach ($node as $key => $value) {
+            $path = is_string($key)
+                ? ($trail === '' ? $key : $trail.'.'.$key)
+                : $trail.'['.$key.']';
+
+            if (is_string($key) && in_array(strtolower($key), static::ENFORCEMENT_KEYS, true)) {
+                $contexts = $this->requiredStatusChecks($value);
+
+                if ($contexts !== null && $contexts !== []) {
+                    $credited[] = $path.' requires '.implode(', ', array_map(static fn (string $c): string => '"'.$c.'"', $contexts));
+                } elseif ($this->switchesProtectionOn($value)) {
+                    $unprotected[] = $path.' is switched on without naming a check';
                 }
             }
 
-            $found[] = ['path' => $relative, 'keys' => $keys === [] ? ['declared, but no protection key'] : $keys];
+            if (is_array($value)) {
+                $deeper = $this->readEnforcementDocument($value, $path);
+                $credited = array_merge($credited, $deeper['credited']);
+                $unprotected = array_merge($unprotected, $deeper['unprotected']);
+            }
         }
 
-        return $found;
+        return ['credited' => $credited, 'unprotected' => $unprotected];
+    }
+
+    /**
+     * The key paths that require a status check, in words a reader can act on.
+     *
+     * @param  array<array-key, mixed>  $node
+     * @return list<string>
+     */
+    protected function enforcementDeclarations(array $node): array
+    {
+        return $this->readEnforcementDocument($node)['credited'];
+    }
+
+    /**
+     * Protection the repo switched on without naming a check — reported in failure
+     * messages so a maintainer can see what to write, never credited as enforcement.
+     *
+     * @param  array<array-key, mixed>  $node
+     * @return list<string>
+     */
+    protected function protectionWithoutChecks(array $node): array
+    {
+        return $this->readEnforcementDocument($node)['unprotected'];
+    }
+
+    /**
+     * Does this value NAME a check a merge has to wait for? Non-null and non-empty
+     * means yes, and the names are what join 1 credits.
+     *
+     * A bare `true` returns null, not an empty list: "protection: true" says a
+     * switch is on and nothing about which check gates the merge, so it cannot make
+     * "a failing test blocks the merge" true. It is reported instead — see
+     * ENFORCEMENT_AMBIGUOUS and ::protectionWithoutChecks().
+     *
+     * @return list<string>|null  null = names no required check
+     */
+    protected function requiredStatusChecks(mixed $value): ?array
+    {
+        if (! is_array($value)) {
+            return null;
+        }
+
+        if (array_is_list($value)) {
+            return $this->contextNames($value);
+        }
+
+        foreach (static::STATUS_CHECK_LIST_KEYS as $listKey) {
+            if (array_key_exists($listKey, $value)) {
+                return $this->contextNames($value[$listKey]);
+            }
+        }
+
+        // A protection block that lists no check requires no check: a required
+        // review, a signature or a linear history still lets a red test merge.
+        return null;
+    }
+
+    /**
+     * Is protection switched on here at all? Used only for the report, never to
+     * credit — an on-switch with no named check must not force a hard-enforcement
+     * sentence out of AGENTS.md.
+     */
+    protected function switchesProtectionOn(mixed $value): bool
+    {
+        return $value === true || (is_array($value) && $value !== []);
+    }
+
+    /**
+     * Check names from either a YAML list (`- PHP test suite`, or ruleset objects
+     * with a `context` key) or a mapping keyed by name (`PHP test suite: true`).
+     *
+     * @return list<string>|null
+     */
+    protected function contextNames(mixed $value): ?array
+    {
+        if (! is_array($value) || $value === []) {
+            return null;
+        }
+
+        $names = [];
+
+        foreach ($value as $key => $item) {
+            if (is_string($item) && trim($item) !== '') {
+                $names[] = trim($item);
+            } elseif (is_array($item)) {
+                foreach (['context', 'check_name', 'name'] as $nameKey) {
+                    if (isset($item[$nameKey]) && is_string($item[$nameKey]) && trim($item[$nameKey]) !== '') {
+                        $names[] = trim($item[$nameKey]);
+                    }
+                }
+            } elseif (is_string($key) && trim($key) !== '' && $item !== false && $item !== null) {
+                $names[] = trim($key);
+            }
+        }
+
+        return $names === [] ? null : array_values(array_unique($names));
     }
 
     /**
@@ -679,6 +1230,17 @@ class AgentsCiClaimsTest extends TestCase
     }
 
     /**
+     * Is this sentence about the gate at all? Either it names the system that
+     * provides the gate, or it uses the word that only makes sense if a gate
+     * exists. See CI_REFERENT and GATING_ADJECTIVE for how each list was chosen.
+     */
+    protected function ciScoped(string $sentence): bool
+    {
+        return preg_match(static::CI_REFERENT, $sentence) === 1
+            || preg_match(static::GATING_ADJECTIVE, $sentence) === 1;
+    }
+
+    /**
      * What AGENTS.md claims per suite, from sentences that mention CI at all.
      * A verb is about the suite when it sits within CLAIM_WINDOW of it, and the
      * claim is negative when a negator sits in the clause spanning verb+token.
@@ -695,7 +1257,7 @@ class AgentsCiClaimsTest extends TestCase
         }
 
         foreach ($sentences as $sentence) {
-            if (! preg_match(static::CI_REFERENT, $sentence)) {
+            if (! $this->ciScoped($sentence)) {
                 continue;
             }
 
