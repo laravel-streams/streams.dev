@@ -73,7 +73,7 @@ All public docs live as flat files under `streams/data/` and are served by URL:
 | Hub guides | `/docs/{slug}` → `streams/data/docs/` |
 | Package reference | `/docs/{package}/{slug}` → `docs/packages/{package}/` |
 
-Package pages (Core, UI, API, SDK, Testing, Client) are the same kind of folder. `php artisan docs:sync push` copies a folder into that package's repository; `docs:sync pull` copies it back. Headings in the sidebar are `docs/nav.json`.
+Package pages (Core, UI, API, SDK, Testing, Client) are the same kind of folder, and their prose belongs to the package: `php artisan docs:sync pull {name}` copies it into `docs/packages/{name}/`, and `docs:sync push {name}` sends it back when this site is the one that edited it. A sync names one package, refuses a checkout that is not exactly its branch's upstream, never deletes a page, and runs the docs checks after a pull before it will commit. Headings in the sidebar are `docs/nav.json`.
 
 See [STYLE.md](STYLE.md) for voice, frontmatter, and content boundaries.
 

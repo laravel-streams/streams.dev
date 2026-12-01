@@ -7,6 +7,7 @@ use App\Support\PackageDocs;
 use Illuminate\Console\Command;
 use RuntimeException;
 use Symfony\Component\Process\Process;
+use Symfony\Component\Yaml\Yaml;
 use Throwable;
 
 /**
@@ -23,21 +24,51 @@ use Throwable;
  * means nobody wrote it there, which is not evidence that anyone meant to
  * remove it, and both directions have destroyed wired-up pages that way.
  *
+ * Everything that could make a sync wrong is checked before the byte it would
+ * write, and each check fails closed:
+ *
+ * 1. push names one package. A bare push used to write into all six repositories.
+ * 2. freshness. The package checkout must be exactly its upstream, or the sync
+ *    reads history nobody has pushed (or writes onto history that has moved).
+ * 3. cleanliness. assertClean() on the destination, as it has always been.
+ * 4. descriptive frontmatter. Every page a pull would write carries the seven
+ *    keys the package owns, and offenders are named together rather than one per
+ *    run. The three governance keys are this site's and are never demanded of a
+ *    package corpus.
+ * 5. after a pull writes, before it commits: the docs checks run against what is
+ *    now on disk. A failure, a timeout, or a check that never reports at all
+ *    puts every file back and refuses. Silence is not a pass.
+ *
+ * --force overrides only the fourth check. It does not buy freshness, it does
+ * not buy the post-write check, and nothing here buys a delete.
+ *
  * Packages are applied one after another, not as one transaction. When a later
  * package refuses, the earlier ones stay applied and stay committed, so the
  * error for that run names what it already applied and confines its reassurance
  * to the package that refused. Nothing in this file may promise that a failed
- * run wrote nothing, because on the default invocation that is not true.
+ * run wrote nothing, because on the default invocation that is not true: every
+ * refusal says which package nothing was written *for*.
  */
 class SyncDocs extends Command
 {
+    /**
+     * A docs test suite that hangs is treated as a failure, not as a pass, so
+     * the ceiling has to be generous enough for the real suite.
+     */
+    protected const LINT_TIMEOUT = 600;
+
     protected $signature = 'docs:sync
         {direction : push (this site onto the package) or pull (the package onto this site)}
-        {package? : core, ui, api, sdk, testing, or client. Omit to sync all of them.}
+        {package? : core, ui, api, sdk, testing, or client. Required for push. Omit for pull to sync all of them.}
         {--page= : Copy this one page and leave every other file alone}
         {--dry-run : Print the copy list without writing}
         {--commit : Commit the markdown in the destination repository}
-        {--push : Push that commit. Requires --commit.}';
+        {--push : Push that commit. Requires --commit.}
+        {--force : Copy a page even when its descriptive frontmatter is incomplete. Affects nothing else}
+        {--lint : Run the docs checks after a pull even when tests drive this command}
+        {--skip-lint : Do not run the docs checks after a pull}
+        {--lint-command= : The check to run after a pull. Default: php artisan test --filter Docs(Content|Registry)Test}
+        {--lint-timeout= : Seconds that check may take. Default: '.self::LINT_TIMEOUT.'}';
 
     protected $description = 'Copy package reference markdown between docs/packages and the package repository.';
 
@@ -58,6 +89,18 @@ class SyncDocs extends Command
         }
 
         $package = $this->argument('package');
+
+        if ($direction === 'push' && ! $package) {
+            $this->error(implode(PHP_EOL, [
+                'push needs the package it is pushing to: php artisan docs:sync push <package>.',
+                '  A push writes into a package repository that other people read and',
+                '  release from, so it never runs across all six as a side effect of a',
+                '  bare command. Nothing was written.',
+            ]));
+
+            return self::FAILURE;
+        }
+
         $names = $package ? [(string) $package] : PackageDocs::names();
 
         if ($this->option('page') && count($names) !== 1) {
@@ -141,10 +184,29 @@ class SyncDocs extends Command
             ? [$site, $repositoryDocs]
             : [$repositoryDocs, $site];
 
+        $this->assertFresh($checkout);
+
         PackageDocs::assertClean($to);
 
         $page = $this->option('page') ?: null;
-        $plan = $this->plan($direction, $package, $from, $to, $page !== null && $page !== '' ? (string) $page : null);
+        $page = $page !== null && $page !== '' ? (string) $page : null;
+
+        $plan = $this->plan($direction, $package, $from, $to, $page);
+
+        // Descriptive keys are checked after plan() and before anything is
+        // written. plan() is where outbound() refuses a page whose governance this
+        // site cannot answer, and that is the more specific complaint of the two:
+        // a page missing both gets told about the field only this site can set.
+        // plan() only reads, so nothing has moved either way at this point.
+        if ($direction === 'pull') {
+            $incoming = $this->markdown($from);
+
+            if ($page !== null) {
+                $incoming = isset($incoming[$page]) ? [$page => $incoming[$page]] : $incoming;
+            }
+
+            $this->assertDescriptiveKeys($direction, $package, $incoming);
+        }
 
         $this->line(strtoupper($direction).' '.$package.' ('.$checkout.')');
 
@@ -170,6 +232,15 @@ class SyncDocs extends Command
 
         $written = 0;
 
+        // What the destination held before this run, so a check that fails after
+        // the write can be put back exactly, pages this run created included.
+        $previous = [];
+
+        foreach ($plan['copy'] as $id) {
+            $target = $to.'/'.$id.'.md';
+            $previous[$id] = is_file($target) ? (string) file_get_contents($target) : null;
+        }
+
         foreach ($plan['copy'] as $id) {
             $markdown = $this->outbound($direction, $package, $from.'/'.$id.'.md', $to.'/'.$id.'.md');
 
@@ -179,6 +250,11 @@ class SyncDocs extends Command
 
             $written++;
         }
+
+        // Runs against what is now on disk, and before any commit: a docs check
+        // that disagrees puts the tree back, so there is nothing to commit and no
+        // half-synced package left dirty for whoever runs the command next.
+        $this->lint($direction, $package, $to, $previous);
 
         $committed = $this->option('commit')
             ? $this->commit($direction, $checkout, $package)
@@ -260,6 +336,255 @@ class SyncDocs extends Command
         }
 
         return $markdown;
+    }
+
+    /**
+     * Refuse to read from, or write to, a package checkout that is not exactly
+     * what its upstream holds.
+     *
+     * A pull copies the working tree, not origin, so a checkout sitting behind
+     * its branch copies older prose over newer site pages and reports no deletes
+     * at all — the sync looks like a no-op while it regresses content. A push
+     * onto that same checkout writes into history that has already moved.
+     *
+     * --force does not reach this gate. The one case it does not check is a
+     * checkout with no origin remote at all, where there is nothing to compare
+     * against; that says so out loud rather than passing silently.
+     */
+    protected function assertFresh(string $checkout): void
+    {
+        if (! PackageDocs::hasOrigin($checkout)) {
+            $this->line('  warning: '.$checkout.' has no origin remote, so docs:sync could not check that it is current.');
+
+            return;
+        }
+
+        PackageDocs::assertFresh($checkout);
+    }
+
+    /**
+     * Every page a pull would write must carry the descriptive frontmatter the
+     * package owns: the seven keys whose truth-maker is that package's code
+     * (STYLE.md, "Documentation ownership"). Nothing else validates that corpus
+     * — the site's own is held to ten keys by DocsContentTest — so a package page
+     * used to arrive with whatever its author happened to type, and the site
+     * found out one broken page per commit.
+     *
+     * The three governance keys are deliberately not checked here and are not
+     * this corpus's to satisfy: outbound() puts the site's own values back, so
+     * whatever a package page says about status is not evidence about anything.
+     *
+     * A page with no frontmatter block at all is left to outbound(), which has a
+     * more specific thing to say about it, and to the post-write check below if
+     * the copy turns out to break a site rule anyway.
+     *
+     * @param  array<string, string>  $pages
+     */
+    protected function assertDescriptiveKeys(string $direction, string $package, array $pages): void
+    {
+        $offenders = [];
+
+        foreach ($pages as $id => $path) {
+            $frontmatter = $this->frontmatter($path);
+
+            if ($frontmatter === null) {
+                continue;
+            }
+
+            $missing = array_values(array_diff(PackageDocs::DESCRIPTIVE_KEYS, array_keys($frontmatter)));
+
+            if ($missing !== []) {
+                $offenders[] = $id.'.md is missing '.implode(', ', $missing);
+            }
+        }
+
+        if ($offenders === []) {
+            return;
+        }
+
+        $report = [
+            $direction.' '.$package.' refuses: '.count($offenders).' page(s) it would write do not carry',
+            '  the descriptive frontmatter the package writes ('.implode(', ', PackageDocs::DESCRIPTIVE_KEYS).'):',
+        ];
+
+        foreach ($offenders as $offender) {
+            $report[] = '  - '.$offender;
+        }
+
+        if ($this->option('force')) {
+            $report[] = '  --force: copying them as they are. This is the only thing --force does.';
+            $this->line(implode(PHP_EOL, $report));
+
+            return;
+        }
+
+        $report[] = '  Write the keys into the page where the page is written, then sync again.';
+        $report[] = '  Nothing was written for '.$package.'. --force copies these pages anyway and buys nothing else:';
+        $report[] = '  not freshness, not a delete, not a passing check.';
+
+        throw new RuntimeException(implode(PHP_EOL, $report));
+    }
+
+    /**
+     * Frontmatter as a mapping, or null when the page has none or it does not parse.
+     *
+     * DocsGovernance works on raw lines on purpose, so that untouched bytes stay
+     * untouched. This needs the keys themselves, which is a different question.
+     *
+     * @return ?array<string, mixed>
+     */
+    protected function frontmatter(string $file): ?array
+    {
+        $markdown = $this->read($file);
+
+        if (! preg_match('/^---\n(.*?)\n---(\n|$)/s', $markdown, $match)) {
+            return null;
+        }
+
+        try {
+            $parsed = Yaml::parse($match[1]);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return is_array($parsed) ? $parsed : null;
+    }
+
+    /**
+     * Re-run the site's own docs checks against the tree a pull has just written,
+     * and put that tree back if they disagree. A copy can be byte-perfect and
+     * still be wrong for this site; until now that surfaced as a red suite after
+     * the commit had already been made.
+     *
+     * A check that never reports — timed out, killed, unable to start — counts as
+     * a failure. Silence is not evidence that the tree is fine.
+     *
+     * @param  array<string, ?string>  $previous
+     */
+    protected function lint(string $direction, string $package, string $to, array $previous): void
+    {
+        if ($direction !== 'pull' || ! $this->lintRequested()) {
+            return;
+        }
+
+        $configured = $this->option('lint-command');
+        $configured = $configured === null || $configured === '' ? null : (string) $configured;
+
+        $displayed = $configured ?? "php artisan test --filter 'Docs(Content|Registry)Test'";
+
+        $command = $configured !== null
+            ? Process::fromShellCommandline($configured, base_path())
+            : new Process([PHP_BINARY, base_path('artisan'), 'test', '--filter', 'Docs(Content|Registry)Test'], base_path());
+
+        $timeout = $this->option('lint-timeout');
+        $timeout = $timeout === null || $timeout === '' ? self::LINT_TIMEOUT : (float) $timeout;
+        $command->setTimeout($timeout);
+
+        $this->line('  checking ('.$displayed.')');
+
+        try {
+            $command->run();
+            $passed = $command->isSuccessful();
+            $report = trim($command->getOutput())."\n".trim($command->getErrorOutput());
+        } catch (Throwable $failure) {
+            $passed = false;
+            $report = 'The check did not report: '.$failure->getMessage();
+        }
+
+        if ($passed) {
+            $this->line('  check passed');
+
+            return;
+        }
+
+        $residue = $this->restore($to, $previous);
+
+        if ($residue !== []) {
+            throw new RuntimeException(implode(PHP_EOL, array_merge(
+                [
+                    "pull {$package} refuses: the docs checks failed, and this run could not put every",
+                    "  file back. Nothing was committed for {$package}, but these pages are still",
+                    '  modified by it, so do not trust the tree until they are sorted out:',
+                ],
+                array_map(fn (string $path) => '  - '.$path, $residue),
+                ['  Discard or fix them, then sync again. The checks said:', $report],
+            )));
+        }
+
+        throw new RuntimeException(implode(PHP_EOL, [
+            "pull {$package} refuses: the docs checks failed against the tree it just wrote, so every",
+            "  file has been put back and nothing was committed for {$package}:",
+            $report,
+        ]));
+    }
+
+    /**
+     * Whether the post-write check runs for this invocation.
+     *
+     * A test suite driving docs:sync is not the operator running it, and the
+     * check would start a second suite inside the first, so it stays off while
+     * tests run unless --lint asks for it. In a real run it is on unless
+     * --skip-lint says otherwise, and that says so on the way out.
+     */
+    protected function lintRequested(): bool
+    {
+        if ($this->option('skip-lint')) {
+            $this->line('  warning: --skip-lint, the pages this pull wrote were not checked.');
+
+            return false;
+        }
+
+        if ($this->option('lint')) {
+            return true;
+        }
+
+        return ! $this->laravel->runningUnitTests();
+    }
+
+    /**
+     * Put back exactly the files this run touched, including the pages it created,
+     * and report the ones that did not go back.
+     *
+     * The rollback is the only place this command acts after a write, so it is the
+     * one refusal whose reassurance has to be earned rather than assumed: a page
+     * that stayed modified is not covered by "nothing was written", and handle()'s
+     * ledger cannot name it either, because a package is recorded only once
+     * syncPackage() returns. A failed write here also never reaches the `=== false`
+     * check — Laravel turns the warning into an ErrorException first — so each path
+     * is caught and verified by reading the file back instead.
+     *
+     * @param  array<string, ?string>  $previous
+     * @return list<string> pages still holding what this run wrote
+     */
+    protected function restore(string $to, array $previous): array
+    {
+        $residue = [];
+
+        foreach ($previous as $id => $contents) {
+            $path = $to.'/'.$id.'.md';
+
+            try {
+                if ($contents === null) {
+                    if (is_file($path) && ! @unlink($path)) {
+                        $residue[] = $path.' (created by this run, still there)';
+                    }
+
+                    continue;
+                }
+
+                file_put_contents($path, $contents);
+            } catch (Throwable $exception) {
+                $residue[] = $path.' ('.trim($exception->getMessage()).')';
+
+                continue;
+            }
+
+            if ((string) @file_get_contents($path) !== $contents) {
+                $residue[] = $path.' (still holds what this run wrote)';
+            }
+        }
+
+        return $residue;
     }
 
     /**
