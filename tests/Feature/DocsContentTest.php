@@ -3,11 +3,12 @@
 namespace Tests\Feature;
 
 use App\Support\DocsNav;
-use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Http;
 use Streams\Core\Support\Facades\Streams;
 use Symfony\Component\Yaml\Yaml;
+use Tests\Support\BranchAncestry;
+use Tests\Support\CommitProofs;
 use Tests\TestCase;
 
 /**
@@ -389,6 +390,7 @@ class DocsContentTest extends TestCase
 
     public function test_changelog_working_branches_require_php_82(): void
     {
+        Http::preventStrayRequests();
         $page = $this->pages()['streams/data/docs/changelog'];
         $body = $page['body'];
 
@@ -421,9 +423,10 @@ class DocsContentTest extends TestCase
         $apiCommit = '0d3ba86d22473114553779420d3c1e15bb096f20';
         $this->assertContains('streams-api@'.$apiCommit.':composer.json', $changelogProof);
 
-        // streams/api is not installed in this app. Read the snapshot the registry cites,
-        // from branch 1.0 (rc/prep was merged into it).
-        $api = $this->registryPackageComposer('streams-api', $apiCommit, '1.0');
+        // streams/api is not installed in this app, so the proof is read from the
+        // snapshot committed with the tests, against the git evidence recorded for
+        // the branch this page names it on.
+        $api = $this->registryPackageComposer('streams-api', $apiCommit);
         $this->assertSame('streams/api', $api['name']);
         $this->assertArrayHasKey('php', $api['require']);
         $this->assertSame('^8.2', $api['require']['php']);
@@ -445,6 +448,7 @@ class DocsContentTest extends TestCase
         $this->assertNotNull($lockedCore);
         $this->assertLockedCoreIsOnBranch($lockedCore, '2.0', 'changelog.md');
         $this->assertSame('^8.2', $lockedCore['require']['php']);
+        $this->assertInstalledCoreManifestMatchesLock($lockedCore);
 
         $this->get('/docs/changelog.md')
             ->assertOk()
@@ -457,6 +461,11 @@ class DocsContentTest extends TestCase
             ->assertDontSee('data-docs-status="partial"', false)
             ->assertDontSee('data-docs-status="planned"', false)
             ->assertDontSee('This feature is partially implemented.', false);
+
+        // The page's claims about other repositories are proved from files in this
+        // repository. Nothing here may ask a service that can answer differently
+        // twice, or answer differently depending on who is asking.
+        Http::assertNothingSent();
     }
 
     public function test_use_cases_starter_requires_core_ui_and_api(): void
@@ -669,218 +678,109 @@ class DocsContentTest extends TestCase
         }
     }
 
-    public function test_registry_checkouts_include_vendor_git_directories_and_worktrees(): void
-    {
-        $originalBase = $this->app->basePath();
-        $root = sys_get_temp_dir().'/streams-registry-'.bin2hex(random_bytes(8));
-        $files = new Filesystem;
-        $originalEnv = getenv('STREAMS_CORE_PATH');
-
-        try {
-            $this->app->setBasePath($root);
-            $files->makeDirectory($root.'/manifest-only', 0755, true);
-            $files->put($root.'/manifest-only/composer.json', '{}');
-            putenv('STREAMS_CORE_PATH='.$root.'/manifest-only');
-
-            foreach (['core', 'api', 'sdk', 'ui', 'testing'] as $package) {
-                $path = $root.'/vendor/streams/'.$package;
-                $files->makeDirectory($path, 0755, true);
-
-                if ($package === 'sdk') {
-                    $files->put($path.'/.git', 'gitdir: /unused-fixture');
-                } else {
-                    $files->makeDirectory($path.'/.git');
-                }
-
-                $this->assertContains($path, $this->packageCheckouts('streams-'.$package));
-            }
-
-            $this->assertNotContains($root.'/manifest-only', $this->packageCheckouts('streams-core'));
-        } finally {
-            $this->app->setBasePath($originalBase);
-            putenv($originalEnv === false ? 'STREAMS_CORE_PATH' : 'STREAMS_CORE_PATH='.$originalEnv);
-            $files->deleteDirectory($root);
-        }
-    }
-
-    public function test_registry_proof_accepts_a_remote_tracking_branch_without_http(): void
-    {
-        Http::preventStrayRequests();
-        $proof = $this->getMockBuilder(self::class)
-            ->disableOriginalConstructor()
-            ->onlyMethods(['packageCheckouts', 'gitSucceeds', 'gitOutput'])
-            ->getMock();
-        $proof->method('packageCheckouts')->willReturn(['/fixture/core']);
-        $proof->method('gitSucceeds')->willReturnCallback(
-            fn (string $checkout, array $arguments): bool => in_array($arguments, [
-                ['cat-file', '-e', 'proof'],
-                ['cat-file', '-e', 'proof^{commit}'],
-                ['merge-base', '--is-ancestor', 'proof', 'origin/2.0'],
-            ], true)
-        );
-        $proof->expects($this->once())->method('gitOutput')
-            ->with('/fixture/core', ['show', 'proof:composer.json'])
-            ->willReturn('{"name":"streams/core","require":{"php":"^8.2"}}');
-
-        $composer = $proof->registryPackageComposer('streams-core', 'proof', '2.0');
-
-        $this->assertSame('^8.2', $composer['require']['php']);
-        Http::assertNothingSent();
-    }
-
     /**
-     * Composer manifest at a registry proof commit.
+     * The Composer manifest a registry proof points at.
      *
-     * Prefers a local checkout (installed vendor packages, the Core symlink's sibling, then the paths
-     * scripts/composer-local.php searches). Otherwise reads that commit from GitHub.
+     * Reads the snapshot committed next to the tests, and proves two things about
+     * it from git evidence recorded by `scripts/record-branch-ancestry.php`: the
+     * snapshot's bytes are the blob that commit holds for that file, and that
+     * commit is on the branch the docs name.
+     *
+     * It used to look for a nearby clone first — `vendor/streams/api`, the Core
+     * symlink's sibling, the paths `scripts/composer-local.php` searches — which
+     * made a docs assertion depend on how Composer had been installed: a
+     * `--prefer-dist` install has no `.git`, and a source clone only knows the
+     * refs it has fetched (`composer/2.0` is not `origin/2.0`). Failing that it
+     * asked GitHub, which made it depend on the runner's remaining
+     * unauthenticated requests. Both are the same mistake: evidence found lying
+     * around is not evidence, and an assertion that reads the network is a
+     * assertion somebody else's rate limit can fail.
      *
      * @return array<string, mixed>
      */
-    protected function registryPackageComposer(string $repository, string $commit, string $branch): array
+    protected function registryPackageComposer(string $repository, string $commit): array
     {
-        foreach ($this->packageCheckouts($repository) as $checkout) {
-            if (! $this->gitSucceeds($checkout, ['cat-file', '-e', $commit.'^{commit}'])) {
-                continue;
-            }
+        $branch = CommitProofs::branch(base_path(), $repository);
+        $snapshot = base_path('tests/fixtures/registry/'.$repository.'-'.$commit.'.json');
 
-            $onBranch = $this->gitSucceeds($checkout, ['merge-base', '--is-ancestor', $commit, $branch])
-                || $this->gitSucceeds($checkout, ['merge-base', '--is-ancestor', $commit, 'origin/'.$branch]);
+        $this->assertFileExists($snapshot, $repository.'@'.$commit.' has no committed snapshot at '.$snapshot.'.');
 
-            if (! $onBranch) {
-                continue;
-            }
+        $evidence = BranchAncestry::load($repository, $branch);
+        $evidence->verifyIntegrity();
 
-            return json_decode(
-                $this->gitOutput($checkout, ['show', $commit.':composer.json']),
-                true,
-                512,
-                JSON_THROW_ON_ERROR
-            );
-        }
+        $blob = $evidence->blobAt($commit, 'composer.json');
 
-        $headers = [
-            'User-Agent' => 'streams.dev-docs-test',
-            'Accept' => 'application/vnd.github+json',
-        ];
+        $this->assertNotNull(
+            $blob,
+            $evidence->describe().' holds no composer.json at '.$commit.'; re-record it with: php scripts/record-branch-ancestry.php'
+        );
 
-        $composer = Http::timeout(20)
-            ->withHeaders($headers)
-            ->get("https://raw.githubusercontent.com/laravel-streams/{$repository}/{$commit}/composer.json")
-            ->throw()
-            ->json();
+        $this->assertSame(
+            $blob,
+            BranchAncestry::hashFile($snapshot),
+            $snapshot.' is not the composer.json that '.$repository.'@'.$commit.' holds, so the proof this page cites says nothing about the file it names.'
+        );
 
-        $this->assertIsArray($composer, "{$repository}@{$commit} composer.json was not readable.");
+        $this->assertTrue(
+            $evidence->isAncestor($commit),
+            $repository.'@'.$commit.' is not provably on branch '.$branch.': '.$evidence->describe().
+                '. Re-record with: php scripts/record-branch-ancestry.php'
+        );
 
-        $status = Http::timeout(20)
-            ->withHeaders($headers)
-            ->get('https://api.github.com/repos/laravel-streams/'.$repository.'/compare/'.rawurlencode($branch).'...'.$commit)
-            ->throw()
-            ->json('status');
-
-        $this->assertContains($status, ['identical', 'behind'], "{$repository}@{$commit} is not on {$branch}.");
-
-        return $composer;
-    }
-
-    /**
-     * @return list<string>
-     */
-    protected function packageCheckouts(string $repository): array
-    {
-        $package = str_starts_with($repository, 'streams-') ? substr($repository, strlen('streams-')) : $repository;
-        $env = getenv('STREAMS_'.strtoupper($package).'_PATH') ?: '';
-        $candidates = $env !== '' ? [$env] : [];
-
-        $vendor = match ($repository) {
-            'streams-core' => 'core',
-            'streams-api' => 'api',
-            'streams-sdk' => 'sdk',
-            'streams-ui' => 'ui',
-            'streams-testing' => 'testing',
-            default => null,
-        };
-
-        if ($vendor !== null) {
-            $candidates[] = base_path('vendor/streams/'.$vendor);
-        }
-
-        $core = realpath(base_path('vendor/streams/core'));
-        if ($core !== false) {
-            $candidates[] = dirname($core).'/'.$repository;
-        }
-
-        foreach ([
-            base_path('../_rc/'.$repository),
-            base_path('../_packages/'.$repository),
-            base_path('../'.$repository),
-        ] as $candidate) {
-            $candidates[] = $candidate;
-        }
-
-        $found = [];
-        foreach ($candidates as $candidate) {
-            $path = rtrim($candidate, '/');
-            if (is_dir($path.'/.git') || is_file($path.'/.git')) {
-                $found[] = $path;
-            }
-        }
-
-        return array_values(array_unique($found));
+        return json_decode(file_get_contents($snapshot), true, 512, JSON_THROW_ON_ERROR);
     }
 
     /**
      * The lock must pin Core to a commit on the branch the docs name rather
      * than to a frozen SHA: branch 2.0 keeps moving, and a pinned reference
      * goes stale the first time it does.
+     *
+     * Proved from git objects recorded in the repository, so it holds whatever
+     * Composer installed: a `--prefer-dist` install leaves no `.git` in
+     * `vendor/streams/core`, and a source install knows only the refs it
+     * fetched, which is why this used to pass or fail by accident.
      */
     protected function assertLockedCoreIsOnBranch(array $lockedCore, string $branch, string $page): void
     {
         $reference = $lockedCore['source']['reference'] ?? null;
         $this->assertNotNull($reference, $page.' records no source reference for streams/core');
 
-        foreach ($this->packageCheckouts('streams-core') as $checkout) {
-            if ($this->gitSucceeds($checkout, ['merge-base', '--is-ancestor', $reference, 'origin/'.$branch])) {
-                $this->assertTrue(true);
+        $evidence = BranchAncestry::load('streams-core', $branch);
+        $evidence->verifyIntegrity();
 
-                return;
-            }
-        }
-
-        $this->fail('streams/core '.$reference.' locked for '.$page.' is not on origin/'.$branch);
+        $this->assertTrue(
+            $evidence->isAncestor($reference),
+            'streams/core '.$reference.' locked for '.$page.' is not provably on branch '.$branch.': '.
+            $evidence->describe().'. composer.lock has moved past what was recorded; re-record with: '.
+            'php scripts/record-branch-ancestry.php'
+        );
     }
 
     /**
-     * @param  list<string>  $arguments
+     * The manifest read out of `vendor/` is only evidence about the locked
+     * commit if it is that commit's manifest. Composer can install the same
+     * commit from a dist archive with no git metadata anywhere, so the bytes are
+     * compared against the recorded blob rather than trusted because an install
+     * happened to put them there.
      */
-    protected function gitSucceeds(string $checkout, array $arguments): bool
+    protected function assertInstalledCoreManifestMatchesLock(array $lockedCore): void
     {
-        return $this->git($checkout, $arguments)['code'] === 0;
-    }
+        $reference = $lockedCore['source']['reference'] ?? null;
+        $evidence = BranchAncestry::load('streams-core', CommitProofs::branch(base_path(), 'streams-core'));
 
-    /**
-     * @param  list<string>  $arguments
-     */
-    protected function gitOutput(string $checkout, array $arguments): string
-    {
-        $result = $this->git($checkout, $arguments);
-        $this->assertSame(0, $result['code'], "git failed in {$checkout}: ".$result['output']);
+        $blob = $evidence->blobAt((string) $reference, 'composer.json');
 
-        return $result['output'];
-    }
+        $this->assertNotNull(
+            $blob,
+            $evidence->describe().' holds no composer.json at '.((string) $reference).
+            '; re-record it with: php scripts/record-branch-ancestry.php'
+        );
 
-    /**
-     * @param  list<string>  $arguments
-     * @return array{code: int, output: string}
-     */
-    protected function git(string $checkout, array $arguments): array
-    {
-        $command = 'git -C '.escapeshellarg($checkout);
-        foreach ($arguments as $argument) {
-            $command .= ' '.escapeshellarg($argument);
-        }
-
-        exec($command.' 2>&1', $output, $code);
-
-        return ['code' => $code, 'output' => trim(implode("\n", $output))];
+        $this->assertSame(
+            $blob,
+            BranchAncestry::hashFile(base_path('vendor/streams/core/composer.json')),
+            'vendor/streams/core/composer.json is not the manifest at the locked Core commit '.substr((string) $reference, 0, 12).
+            ', so what this page says about Core describes a file that is not installed.'
+        );
     }
 }

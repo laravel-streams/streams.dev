@@ -1,0 +1,23 @@
+{
+    "schema": "streams-dev/branch-ancestry@1",
+    "repository": "laravel-streams/streams-core",
+    "branch": "2.0",
+    "url": "https://github.com/laravel-streams/streams-core.git",
+    "captured_at": "2026-12-01T04:36:07Z",
+    "source_run_url": null,
+    "tip": "5c61e9f5b121d0bfafd6c449380628eb823e97cc",
+    "proves_membership_of": [
+        "5c61e9f5b121d0bfafd6c449380628eb823e97cc"
+    ],
+    "proves_bytes_at": {
+        "5c61e9f5b121d0bfafd6c449380628eb823e97cc": [
+            "composer.json"
+        ]
+    },
+    "commits": {
+        "5c61e9f5b121d0bfafd6c449380628eb823e97cc": "dHJlZSA1YjhkOTlkNzYyNTcxMDFhZDQ5Nzk3OTA4NDFmYjdkYTQ1MDU0MDBlCnBhcmVudCA3NjMzZmZhYjM1OTMxM2JlY2E5MWE1NDc1Nzc2ZTVhMDk4YjMxNGJkCmF1dGhvciBSeWFuIFRob21wc29uIDxyeWFuQHB5cm9jbXMuY29tPiAxNzk0Njc0MDkyIC0wNjAwCmNvbW1pdHRlciBSeWFuIFRob21wc29uIDxyeWFuQHB5cm9jbXMuY29tPiAxNzk0Njc0MDkyIC0wNjAwCgpCb290IHdpdGhvdXQgYW4gYXBwIGNvbXBvc2VyLmxvY2sgb3IgY29tcG9zZXIuanNvbgoKJ2NvbXBvc2VyLmpzb24nIGFuZCAnY29tcG9zZXIubG9jaycgd2VyZSByZWFkIHdpdGggZmlsZV9nZXRfY29udGVudHMoKSBhdCBib290LCBzbyBhbnkKaG9zdCBhcHBsaWNhdGlvbiB3aXRob3V0IHRob3NlIGZpbGVzIC0gYSBwYWNrYWdlIHRlc3QgYXBwLCBhIHBoYXIsIGEgY29udGFpbmVyIGJ1aWx0CndpdGhvdXQgdGhlIGxvY2sgLSB0aHJldyBiZWZvcmUgdGhlIGFwcCBmaW5pc2hlZCBib290aW5nLCBhbmQgcmVnaXN0ZXJBZGRvbnMoKSB0aGVuCm1lcmdlZCAkbG9ja1sncGFja2FnZXMtZGV2J10gd2hpY2ggYSAtLW5vLWRldiBpbnN0YWxsIGRvZXMgbm90IHdyaXRlLgoKQm90aCBzaW5nbGV0b25zIG5vdyByZXNvbHZlIHRvIGFuIGVtcHR5IGFycmF5IHdoZW4gdGhlIGZpbGUgaXMgYWJzZW50LCBhbmQgdGhlIGFkZG9uCnNjYW4gcmVhZHMgZWFjaCBrZXkgZGVmZW5zaXZlbHkuCg=="
+    },
+    "trees": {
+        "5b8d99d76257101ad4979790841fb7da4505400e": "MTAwNjQ0IC5naXRpZ25vcmUA5DbabKbWKY3o8OYb0xJHta7d8k8xMDA2NDQgLm5wbWlnbm9yZQD+CQEpgliA4xXzXCjFIFphVJPDijEwMDY0NCAudHJhdmlzLnltbAC3O3AgiCYCo2MwYSw1da22pfEWAzEwMDY0NCBMSUNFTlNFLm1kAI7JZvvjk+Mkkturif6zFa16aLzWMTAwNjQ0IFJFQURNRS5tZACRty4v3hXqhkzZ2IkGZtdogexm6zEwMDY0NCBjb21wb3Nlci5qc29uAM8v0GZvpilOC8o9/cZu8Wlf6mieNDAwMDAgZG9jcwCTEwqeuksie96FBUl4ERGdT51YcTQwMDAwIG9wcwCa4rMPQZtPqLnYJrRkdWnm3xOqQjEwMDY0NCBwaHBzcGVjLnltbAAApGXprinmElq8LSIs398csx+vvzEwMDY0NCBwaHB1bml0LnhtbADnY4KKvLj16zQCDkevayfSgqvDrDEwMDY0NCBwaW50Lmpzb24AVT/jpkp9kWA2BlUUKqZRY4ZCsTo0MDAwMCByZXNvdXJjZXMA1FV5i1Y4DgPt3PWzEgvFwBworQcxMDA2NDQgc2FtaS5waHAAbHa3h6z2j/wKaLFGYEnwzoZBOto0MDAwMCBzcmMATUh19NDhmDo0GlvAJh47/RzgosQ0MDAwMCB0ZXN0cwDy7xctKfzr5Wndsz7uGr3ZWNirxw=="
+    }
+}
