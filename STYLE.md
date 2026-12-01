@@ -51,6 +51,8 @@ A sync also refuses before it writes anything, rather than after:
 
 A sync never deletes a page in either direction. A page present on one side and missing from the other means nobody wrote it there, which is not evidence that anyone meant to remove it. `push` names one package; a bare `docs:sync push` writes nowhere, because it would otherwise commit into six repositories that other people release from.
 
+A pull across all six packages is not one transaction. Packages are applied in order, so a run that writes `core` and then refuses on `ui` leaves `core` applied — the error names what it already applied, and that is the whole record of it. Re-running after fixing the refused package re-applies nothing that already landed: a page that now matches its source is reported as kept, not copied again.
+
 ## Hub vs section content
 
 - **Hub docs** explain workflows, architecture, and when to use a feature. Link to section docs for API reference.
