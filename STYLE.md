@@ -35,21 +35,30 @@ Entry `id` is the filename without `.md`. `tests/Feature/DocsContentTest.php` en
 
 ## Documentation ownership
 
-Package reference is written in the package repository and published here. Which side owns which field follows one question: who can say it is false.
+A package reference page is written in the package repository that owns the code it describes, and published from here. The split follows one question: who can say what would make this field false?
 
-- **The package** owns page prose and the seven descriptive keys — `title`, `nav_title`, `description`, `section`, `package`, `order`, `tags`. Their truth-maker is the package's own code, so they travel with the prose.
-- **This site** owns `status`, `tracking_task` and `editorial_status`. They record what the registry audit in `docs/REGISTRY.md` has verified, so a page arriving from a package is not evidence about them and a sync neither demands nor honours them.
+| Owner | Fields |
+|-------|--------|
+| Package repository | body prose, `title`, `nav_title`, `description`, `section`, `package`, `order`, `tags` |
+| streams.dev | `status`, `tracking_task`, `editorial_status`, `docs/nav.json`, `docs/registry.json`, publishing |
 
-`php artisan docs:sync pull {name}` copies prose in and puts this site's three lines back at the positions this site had them; `docs:sync push {name}` removes those three lines before prose lands in the package. Nothing else is rewritten: quoting, key order, comments and body prose move byte for byte. Where this site holds no value to restore — a page it has never published — the sync refuses and names the page, because inventing a `status` there is the failure this split exists to prevent.
+The governance fields state what this site has **verified**, not how the prose reads. `status` is pinned to that audit: every audited page has a row in `docs/registry.json` whose `proof` cites a `package@sha` and a finding, and `tests/Feature/DocsRegistryTest.php` asserts the row's `status` equals the page's. A package cannot certify a claim about this site's verification, so a package `docs/` file carries the seven keys in the first row and never carries `status`, `tracking_task`, or `editorial_status`.
 
-A sync also refuses before it writes anything, rather than after:
+`status` accepts only `implemented`, `partial`, and `planned`. A package's own readiness marker is not a status, and it cannot reach a published page: on a pull `docs:sync` writes this site's own `status` line back over whatever arrived, and refuses the page outright where this site has no such line to put back. A package page whose prose arrives here sheds that line instead of having it aliased into `status`, because a derived value is an unverified claim wearing an audited field's name. A page arriving from a package with no page on this site to pair it with is a refusal, not a default: someone who has checked the feature sets `status` and `tracking_task` by hand, and adds the `docs/nav.json` entry and the `docs/registry.json` row in the same commit.
+
+The tool copies markdown byte for byte in both directions. It translates no field and renames nothing: it reads the frontmatter block to lift the three governance lines out on push and set each one back at the position this site had written it, which is what lets prose travel both ways while governance travels neither. A destination page the source lacks is reported as `keep` and stays exactly where it is, so an incremental sync is safe without `--page`; `--page` narrows what is copied, not what is protected.
+
+Neither direction deletes a page as a matter of policy. A page is absent from a package because nobody wrote it there, which is not evidence that anyone deleted it — `docs/packages/core/authorization.md`, `docs/packages/sdk/onboard.md`, `docs/packages/sdk/tap.md`, and the six pages under `docs/packages/testing/` are authored on this site and are canonical here. Removing any page from `docs/packages/**` is a deliberate, separately committed, human decision.
+
+This site owns a page's **identity** — that it exists, its slug, its place in `docs/nav.json`, and whether two overlapping pages merge. The package owns its **content**. Fixing prose is a package-repo change; splitting, merging, or renaming a page is a change here.
+
+The frontmatter block is read on the way in for one more reason, and it is a refusal rather than a rewrite: an incoming page with no frontmatter, or missing any of the seven keys in the table above, is named and not copied. `--force` overrides that check and nothing else. A sync refuses before the byte it concerns for three other reasons too:
 
 - the package checkout is not exactly its branch's upstream. A pull reads the working tree, so a checkout sitting behind its branch copies older prose over newer site pages and reports nothing odd. `git pull --ff-only` first.
-- the destination tree is dirty.
-- an incoming page is missing any of the seven descriptive keys. Every offender is named in one pass; `--force` copies them anyway and affects nothing else.
-- the docs checks disagree with what was written. A pull runs `DocsContentTest` and `DocsRegistryTest` after writing and before `--commit`, and puts each file back exactly as it was if they fail. A check that times out or dies counts as failing, not passing. `--skip-lint` skips them and says so in the output.
+- the destination tree is dirty, so a sync never buries uncommitted work of somebody else's.
+- the docs checks disagree with what was written. A pull runs `DocsContentTest` and `DocsRegistryTest` after writing and before `--commit`, and puts each file back exactly as it was if they fail; a check that times out or dies counts as failing, not passing. `--skip-lint` skips them and says so in the output.
 
-A sync never deletes a page in either direction. A page present on one side and missing from the other means nobody wrote it there, which is not evidence that anyone meant to remove it. `push` names one package; a bare `docs:sync push` writes nowhere, because it would otherwise commit into six repositories that other people release from.
+`push` names one package. A bare `docs:sync push` writes nowhere, because it would otherwise commit into six repositories that other people release from.
 
 A pull across all six packages is not one transaction. Packages are applied in order, so a run that writes `core` and then refuses on `ui` leaves `core` applied — the error names what it already applied, and that is the whole record of it. Re-running after fixing the refused package re-applies nothing that already landed: a page that now matches its source is reported as kept, not copied again.
 
