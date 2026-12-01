@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Console\Commands\SyncDocs;
 use Illuminate\Support\Facades\Artisan;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
@@ -249,6 +250,48 @@ class DocsSyncGuardsTest extends TestCase
         $this->assertFileContainsString('Site actions prose.', $root.'/site/core/actions.md');
         $this->assertSame($dirty, $this->porcelain($root.'/site'));
         $this->assertStringNotContainsString('Sync core docs', $this->git($root.'/site', 'log', '--format=%s'));
+    }
+
+    public function test_a_page_it_cannot_put_back_is_named_rather_than_reassured(): void
+    {
+        $directory = sys_get_temp_dir().'/streams-rollback-'.uniqid('', true);
+        mkdir($directory, 0755, true);
+        $this->fixtures[] = $directory;
+
+        // What the rollback has to undo: one page this run modified, one it created.
+        // The modified one is read-only, so putting it back cannot succeed quietly.
+        file_put_contents($directory.'/modified.md', 'the bytes this run wrote');
+        chmod($directory.'/modified.md', 0444);
+        file_put_contents($directory.'/created.md', 'a page this run created');
+
+        $residue = $this->rollback($directory, [
+            'modified' => 'the bytes that were there before',
+            'created' => null,
+        ]);
+
+        // The page it created goes (unlink answers to the directory, not the file's
+        // own mode). The page that stayed modified is the one reported: under
+        // Laravel the failed write arrives as an ErrorException, never as a false
+        // return, so this is the branch that has to catch it.
+        $this->assertFileDoesNotExist($directory.'/created.md');
+        $this->assertCount(1, $residue);
+        $this->assertStringContainsString('modified.md', $residue[0]);
+        $this->assertSame('the bytes this run wrote', file_get_contents($directory.'/modified.md'));
+
+        chmod($directory.'/modified.md', 0644);
+    }
+
+    /**
+     * Call the rollback the command uses, so its honesty is testable on its own.
+     *
+     * @param  array<string, ?string>  $previous
+     * @return list<string>
+     */
+    protected function rollback(string $directory, array $previous): array
+    {
+        $restore = new \ReflectionMethod(SyncDocs::class, 'restore');
+
+        return $restore->invoke(app(SyncDocs::class), $directory, $previous);
     }
 
     public function test_a_pull_whose_check_passes_writes_and_commits(): void

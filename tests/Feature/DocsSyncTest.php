@@ -2,7 +2,11 @@
 
 namespace Tests\Feature;
 
+use App\Console\Commands\SyncDocs;
 use App\Support\DocsGovernance;
+use App\Support\PackageDocs;
+use Illuminate\Support\Facades\Artisan;
+use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
@@ -16,8 +20,10 @@ use Tests\TestCase;
  * package's `status: ready` reached a published page that means something else.
  *
  * The tests below are that line, plus the refusal that stands where a page has
- * no site value to restore. Every case runs against temp fixtures: this suite
- * never writes a real package repository.
+ * no site value to restore, plus what a refusal may claim about the run that
+ * raised it: packages are applied one after another, so a run that refuses on
+ * the second has already applied the first. Every case runs against temp
+ * fixtures: this suite never writes a real package repository.
  */
 class DocsSyncTest extends TestCase
 {
@@ -106,8 +112,13 @@ class DocsSyncTest extends TestCase
     protected function tearDown(): void
     {
         putenv('STREAMS_DOCS_ROOT');
-        putenv('STREAMS_CORE_PATH');
-        unset($_ENV['STREAMS_DOCS_ROOT'], $_ENV['STREAMS_CORE_PATH']);
+        unset($_ENV['STREAMS_DOCS_ROOT']);
+
+        foreach (PackageDocs::names() as $name) {
+            $variable = 'STREAMS_'.strtoupper($name).'_PATH';
+            putenv($variable);
+            unset($_ENV[$variable]);
+        }
 
         foreach ($this->fixtures as $path) {
             $this->removeTree($path);
@@ -205,6 +216,9 @@ class DocsSyncTest extends TestCase
         // what arrived, because a new page needs governance a tool cannot know.
         $this->artisan('docs:sync', ['direction' => 'pull', 'package' => 'core'])
             ->expectsOutputToContain('helpers.md has no page here to restore governance from')
+            // Nothing was applied before this refusal — a single package,
+            // refused while planning — so the run must not invent a history.
+            ->doesntExpectOutputToContain('Applied earlier in this run')
             ->assertFailed();
 
         // A refusal is a refusal before it is a partial write. policies.md was
@@ -250,6 +264,76 @@ class DocsSyncTest extends TestCase
             ->assertFailed();
 
         $this->assertSame(self::SITE_POLICY."\n", file_get_contents($root.'/site/core/policies.md'));
+    }
+
+    /**
+     * The documented default invocation — `docs:sync pull`, no package argument
+     * — walks every package and applies each one completely before the next is
+     * planned. A later refusal cannot promise that the run wrote nothing, and on
+     * `--commit` it cannot promise that it committed nothing: the earlier package
+     * is already in the site repository's history. So the claim is bounded to the
+     * package that refused and the applied ones are named. Making the whole run
+     * transactional is a different design (t_b2aa3f1c); these two cases assert
+     * that the message matches the repository.
+     *
+     * They read a real output buffer rather than expectsOutputToContain, because
+     * Laravel's output mock lets one expectation satisfy one write, and a refusal
+     * is a single multi-line write.
+     */
+    public function test_a_refusal_after_another_package_was_synced_names_what_the_run_applied(): void
+    {
+        $root = $this->fixture('2.0', withUi: true);
+        $this->removeFromPackage($root, 'helpers');
+        $ui = file_get_contents($root.'/site/ui/index.md');
+
+        $output = $this->sync(['direction' => 'pull'], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit);
+
+        // The two lines an operator reads last, byte for byte: the claim bounded
+        // to the refusing package, then the accounting for the rest of the run.
+        $this->assertSame([
+            '  then sync again. Nothing was written for ui.',
+            '  Applied earlier in this run: core (written). Those changes stand.',
+        ], array_slice(explode("\n", trim($output)), -2));
+
+        // The unqualified sentence, period included, is the claim that was false.
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // core really was applied, which is what the run reports rather than denies.
+        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
+
+        // ui really was not: no page created, no page touched.
+        $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
+        $this->assertSame($ui, file_get_contents($root.'/site/ui/index.md'));
+
+        // `core (written)` and not `committed`: the site repo has only its fixture commit.
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    public function test_a_refusal_after_a_committed_package_names_the_commit_that_stands(): void
+    {
+        $root = $this->fixture('2.0', withUi: true);
+        $this->removeFromPackage($root, 'helpers');
+
+        $output = $this->sync(['direction' => 'pull', '--commit' => true], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit);
+        $this->assertSame([
+            '  then sync again. Nothing was written for ui.',
+            '  Applied earlier in this run: core (written and committed). Those changes stand.',
+        ], array_slice(explode("\n", trim($output)), -2));
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // The site repository carries that commit while the command exits failure.
+        // Naming it, instead of denying it, is what makes the refusal actionable.
+        $this->assertSame(
+            "Sync core docs from the package repository.\nsync fixture",
+            $this->gitLog($root.'/site')
+        );
+
+        $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
+        $this->assertSame('sync fixture', $this->gitLog($root.'/ui'));
     }
 
     public function test_a_paired_page_reports_unchanged_after_a_round_trip(): void
@@ -336,7 +420,7 @@ class DocsSyncTest extends TestCase
         $this->commit($root.'/repo');
     }
 
-    protected function fixture(string $branch): string
+    protected function fixture(string $branch, bool $withUi = false): string
     {
         $root = sys_get_temp_dir().'/streams-docs-sync-'.bin2hex(random_bytes(4));
         mkdir($root.'/site/core', 0777, true);
@@ -350,11 +434,42 @@ class DocsSyncTest extends TestCase
         file_put_contents($root.'/repo/docs/helpers.md', "stale\n");
         file_put_contents($root.'/repo/docs/policies.md', self::PACKAGE_POLICY."\n");
 
+        if ($withUi) {
+            // A second package that pairs cleanly, plus a page this site has
+            // never had, so a full run applies one package and then refuses on
+            // the next. The site side has to exist before the site repo is
+            // committed, or it would read as uncommitted work of its own.
+            mkdir($root.'/site/ui', 0777, true);
+            mkdir($root.'/ui/docs', 0777, true);
+
+            file_put_contents($root.'/site/ui/index.md', "---\ntitle: UI\nstatus: implemented\n---\n\nSite UI prose.\n");
+            file_put_contents($root.'/ui/docs/index.md', "---\ntitle: UI\n---\n\nPackage UI prose.\n");
+            file_put_contents($root.'/ui/docs/orphan.md', "---\ntitle: Orphan\n---\n\nPackage-only UI prose.\n");
+        }
+
         $this->gitInit($root.'/site', 'main');
         $this->gitInit($root.'/repo', $branch);
 
         putenv('STREAMS_DOCS_ROOT='.$root.'/site');
         putenv('STREAMS_CORE_PATH='.$root.'/repo');
+
+        if ($withUi) {
+            $this->gitInit($root.'/ui', '1.0');
+            putenv('STREAMS_UI_PATH='.$root.'/ui');
+        }
+
+        // A package this fixture does not carry must not fall back to a real
+        // checkout either: PackageDocs resolves its candidates against
+        // base_path(), and this suite is not allowed to read one, let alone
+        // write to one. Pointing the rest at a directory that does not exist
+        // means a run that reaches them fails there instead.
+        foreach (PackageDocs::names() as $name) {
+            $variable = 'STREAMS_'.strtoupper($name).'_PATH';
+
+            if (($value = getenv($variable)) === false || $value === '') {
+                putenv($variable.'='.$root.'/absent/'.$name);
+            }
+        }
 
         $this->fixtures[] = $root;
 
@@ -379,6 +494,36 @@ class DocsSyncTest extends TestCase
     {
         $process = new Process($command, $directory);
         $process->mustRun();
+    }
+
+    /**
+     * Run docs:sync and hand back what it actually printed, with the exit code
+     * in $exit and the fixture directory reduced to a placeholder. Laravel's
+     * fluent output mock satisfies one expectation per write and a refusal is
+     * one multi-line write, so it cannot assert a message of several lines; a
+     * buffer can be read whole.
+     *
+     * @param  array<string, mixed>  $parameters
+     */
+    protected function sync(array $parameters, string $root, ?int &$exit): string
+    {
+        $buffer = new BufferedOutput;
+
+        $exit = Artisan::call('docs:sync', $parameters, $buffer);
+
+        return str_replace($root, '<root>', $buffer->fetch());
+    }
+
+    /**
+     * Commit subjects, newest first, so a test can say exactly how many commits
+     * a run made and which side of the split they landed on.
+     */
+    protected function gitLog(string $directory): string
+    {
+        $process = new Process(['git', 'log', '--format=%s'], $directory);
+        $process->mustRun();
+
+        return trim($process->getOutput());
     }
 
     protected function removeTree(string $path): void

@@ -24,23 +24,30 @@ use Throwable;
  * means nobody wrote it there, which is not evidence that anyone meant to
  * remove it, and both directions have destroyed wired-up pages that way.
  *
- * Everything that could make the sync wrong is checked before the first byte is
- * written, and each check fails closed:
+ * Everything that could make a sync wrong is checked before the byte it would
+ * write, and each check fails closed:
  *
  * 1. push names one package. A bare push used to write into all six repositories.
  * 2. freshness. The package checkout must be exactly its upstream, or the sync
- *    would copy history nobody has pushed (or onto history that has moved).
+ *    reads history nobody has pushed (or writes onto history that has moved).
  * 3. cleanliness. assertClean() on the destination, as it has always been.
- * 4. descriptive frontmatter. Every page a pull would write must carry the
- *    seven keys the package owns; offenders are listed together, not one per run.
- *    Governance refusals from outbound() then follow, and --commit never runs on
- *    a refusal, so a rejected page cannot survive as an uncommitted change.
- * 5. after a pull, before committing: the docs checks run against what was just
- *    written. A failure, a timeout, or a check that never reports at all restores
- *    the tree and refuses. Silence is not a pass.
+ * 4. descriptive frontmatter. Every page a pull would write carries the seven
+ *    keys the package owns, and offenders are named together rather than one per
+ *    run. The three governance keys are this site's and are never demanded of a
+ *    package corpus.
+ * 5. after a pull writes, before it commits: the docs checks run against what is
+ *    now on disk. A failure, a timeout, or a check that never reports at all
+ *    puts every file back and refuses. Silence is not a pass.
  *
  * --force overrides only the fourth check. It does not buy freshness, it does
  * not buy the post-write check, and nothing here buys a delete.
+ *
+ * Packages are applied one after another, not as one transaction. When a later
+ * package refuses, the earlier ones stay applied and stay committed, so the
+ * error for that run names what it already applied and confines its reassurance
+ * to the package that refused. Nothing in this file may promise that a failed
+ * run wrote nothing, because on the default invocation that is not true: every
+ * refusal says which package nothing was written *for*.
  */
 class SyncDocs extends Command
 {
@@ -102,20 +109,72 @@ class SyncDocs extends Command
             return self::FAILURE;
         }
 
+        /**
+         * Packages this run has already applied, in the order it applied them,
+         * as name => what actually happened to it. A failure has to be reported
+         * against this ledger: the loop does not roll anything back, and an
+         * earlier package may be sitting in a commit by the time a later one
+         * refuses.
+         *
+         * @var array<string, string>
+         */
+        $applied = [];
+
         foreach ($names as $name) {
             try {
-                $this->syncPackage($direction, $name);
+                $effect = $this->syncPackage($direction, $name);
             } catch (Throwable $exception) {
-                $this->error($exception->getMessage());
+                $this->error($this->failure($applied, $exception->getMessage()));
 
                 return self::FAILURE;
+            }
+
+            if ($effect['written']) {
+                $applied[$name] = $effect['committed'] ? 'written and committed' : 'written';
             }
         }
 
         return self::SUCCESS;
     }
 
-    protected function syncPackage(string $direction, string $package): void
+    /**
+     * The message for a package this run failed on.
+     *
+     * A refusal says what it did not do, and that is only ever true about the
+     * package it names — each refusal carries that scope in its own last line.
+     * Which packages this run *did* apply is knowledge the loop has and
+     * outbound() does not, so it is appended here, as the last line the operator
+     * reads. An empty ledger is the only case where the run genuinely wrote
+     * nothing at all, and that is the case where no extra line is added.
+     *
+     * @param  array<string, string>  $applied  package => what this run did to it
+     */
+    protected function failure(array $applied, string $message): string
+    {
+        if ($applied === []) {
+            return $message;
+        }
+
+        $ledger = [];
+
+        foreach ($applied as $name => $effect) {
+            $ledger[] = $name.' ('.$effect.')';
+        }
+
+        return $message.PHP_EOL
+            .'  Applied earlier in this run: '.implode(', ', $ledger).'. Those changes stand.';
+    }
+
+    /**
+     * Sync one package, and report what that call actually changed.
+     *
+     * The caller keeps a ledger of these so a refusal on a later package can say
+     * what the run already applied. A dry run writes nothing and so can never
+     * appear in that ledger.
+     *
+     * @return array{written: bool, committed: bool}
+     */
+    protected function syncPackage(string $direction, string $package): array
     {
         $checkout = PackageDocs::checkout($package);
         $site = PackageDocs::siteDirectory($package);
@@ -164,15 +223,17 @@ class SyncDocs extends Command
         }
 
         if ($this->option('dry-run')) {
-            return;
+            return ['written' => false, 'committed' => false];
         }
 
         if (! is_dir($to) && ! mkdir($to, 0755, true) && ! is_dir($to)) {
             throw new RuntimeException("Could not create {$to}.");
         }
 
-        // What the destination held before this run, so a failed check after the
-        // write can be put back exactly, including pages this run created.
+        $written = 0;
+
+        // What the destination held before this run, so a check that fails after
+        // the write can be put back exactly, pages this run created included.
         $previous = [];
 
         foreach ($plan['copy'] as $id) {
@@ -186,13 +247,20 @@ class SyncDocs extends Command
             if (file_put_contents($to.'/'.$id.'.md', $markdown) === false) {
                 throw new RuntimeException("Could not write {$to}/{$id}.md.");
             }
+
+            $written++;
         }
 
-        $this->lint($direction, $to, $previous);
+        // Runs against what is now on disk, and before any commit: a docs check
+        // that disagrees puts the tree back, so there is nothing to commit and no
+        // half-synced package left dirty for whoever runs the command next.
+        $this->lint($direction, $package, $to, $previous);
 
-        if ($this->option('commit')) {
-            $this->commit($direction, $checkout, $package);
-        }
+        $committed = $this->option('commit')
+            ? $this->commit($direction, $checkout, $package)
+            : false;
+
+        return ['written' => $written > 0, 'committed' => $committed];
     }
 
     /**
@@ -206,7 +274,10 @@ class SyncDocs extends Command
      * an audited field's name.
      *
      * This runs while planning as well as while writing, so a page it would
-     * refuse lands the refusal before anything has been written anywhere.
+     * refuse is refused before that package has written anything. It does not
+     * follow that the run wrote nothing: the packages before this one are
+     * already applied, and only handle() knows that. Each message therefore says
+     * which package nothing was written for, and never more than that.
      */
     protected function outbound(string $direction, string $package, string $source, string $destination): string
     {
@@ -225,7 +296,7 @@ class SyncDocs extends Command
                 '  docs:sync will not invent a status: someone who has checked the feature sets status,',
                 '  tracking_task and editorial_status on the site page by hand.',
                 '  Add the page, its docs/nav.json entry and its docs/registry.json row in one commit,',
-                '  then sync again. Nothing was written.',
+                '  then sync again. Nothing was written for '.$package.'.',
             ]));
         }
 
@@ -237,7 +308,7 @@ class SyncDocs extends Command
                 "pull {$package} refuses: {$id}.md arrives with no YAML frontmatter, so the governance of the",
                 "  page here has nowhere to go: {$destination}.",
                 '  Give that page a frontmatter block where it is written, then sync again.',
-                '  Nothing was written.',
+                '  Nothing was written for '.$package.'.',
             ]));
         }
 
@@ -249,7 +320,7 @@ class SyncDocs extends Command
                     ' and the page here has no value to restore it from.',
                 "  {$destination} has no such line to put back.",
                 '  Set '.implode(' and ', $unanswered).' on the site page yourself. docs:sync copies prose,',
-                '  it does not certify it. Nothing was written.',
+                '  it does not certify it. Nothing was written for '.$package.'.',
             ]));
         }
 
@@ -348,7 +419,7 @@ class SyncDocs extends Command
         }
 
         $report[] = '  Write the keys into the page where the page is written, then sync again.';
-        $report[] = '  Nothing was written. --force copies these pages anyway and buys nothing else:';
+        $report[] = '  Nothing was written for '.$package.'. --force copies these pages anyway and buys nothing else:';
         $report[] = '  not freshness, not a delete, not a passing check.';
 
         throw new RuntimeException(implode(PHP_EOL, $report));
@@ -390,7 +461,7 @@ class SyncDocs extends Command
      *
      * @param  array<string, ?string>  $previous
      */
-    protected function lint(string $direction, string $to, array $previous): void
+    protected function lint(string $direction, string $package, string $to, array $previous): void
     {
         if ($direction !== 'pull' || ! $this->lintRequested()) {
             return;
@@ -426,11 +497,23 @@ class SyncDocs extends Command
             return;
         }
 
-        $this->restore($to, $previous);
+        $residue = $this->restore($to, $previous);
+
+        if ($residue !== []) {
+            throw new RuntimeException(implode(PHP_EOL, array_merge(
+                [
+                    "pull {$package} refuses: the docs checks failed, and this run could not put every",
+                    "  file back. Nothing was committed for {$package}, but these pages are still",
+                    '  modified by it, so do not trust the tree until they are sorted out:',
+                ],
+                array_map(fn (string $path) => '  - '.$path, $residue),
+                ['  Discard or fix them, then sync again. The checks said:', $report],
+            )));
+        }
 
         throw new RuntimeException(implode(PHP_EOL, [
-            'pull refuses: the docs checks failed against the tree it just wrote, so every file',
-            '  has been put back and nothing was committed:',
+            "pull {$package} refuses: the docs checks failed against the tree it just wrote, so every",
+            "  file has been put back and nothing was committed for {$package}:",
             $report,
         ]));
     }
@@ -459,25 +542,49 @@ class SyncDocs extends Command
     }
 
     /**
-     * Put back exactly the files this run touched, including the pages it created.
+     * Put back exactly the files this run touched, including the pages it created,
+     * and report the ones that did not go back.
+     *
+     * The rollback is the only place this command acts after a write, so it is the
+     * one refusal whose reassurance has to be earned rather than assumed: a page
+     * that stayed modified is not covered by "nothing was written", and handle()'s
+     * ledger cannot name it either, because a package is recorded only once
+     * syncPackage() returns. A failed write here also never reaches the `=== false`
+     * check — Laravel turns the warning into an ErrorException first — so each path
+     * is caught and verified by reading the file back instead.
      *
      * @param  array<string, ?string>  $previous
+     * @return list<string> pages still holding what this run wrote
      */
-    protected function restore(string $to, array $previous): void
+    protected function restore(string $to, array $previous): array
     {
+        $residue = [];
+
         foreach ($previous as $id => $contents) {
             $path = $to.'/'.$id.'.md';
 
-            if ($contents === null) {
-                if (is_file($path)) {
-                    unlink($path);
+            try {
+                if ($contents === null) {
+                    if (is_file($path) && ! @unlink($path)) {
+                        $residue[] = $path.' (created by this run, still there)';
+                    }
+
+                    continue;
                 }
+
+                file_put_contents($path, $contents);
+            } catch (Throwable $exception) {
+                $residue[] = $path.' ('.trim($exception->getMessage()).')';
 
                 continue;
             }
 
-            file_put_contents($path, $contents);
+            if ((string) @file_get_contents($path) !== $contents) {
+                $residue[] = $path.' (still holds what this run wrote)';
+            }
         }
+
+        return $residue;
     }
 
     /**
@@ -510,8 +617,8 @@ class SyncDocs extends Command
             $target = $to.'/'.$id.'.md';
 
             // outbound() first, on purpose: it is what refuses a page with no
-            // destination to restore governance from, and the plan has to fail
-            // before a single file has been written.
+            // destination to restore governance from, and this package's plan
+            // has to fail before a single one of its files has been written.
             $outbound = $this->outbound($direction, $package, $path, $target);
 
             if (! is_file($target) || $this->read($target) !== $outbound) {
@@ -540,7 +647,13 @@ class SyncDocs extends Command
         return $files;
     }
 
-    protected function commit(string $direction, string $checkout, string $package): void
+    /**
+     * Commit the synced markdown, and report whether a commit was made: the
+     * ledger in handle() distinguishes a package whose files were written from
+     * one whose files were also committed, because only the second is already
+     * in a repository's history when a later package refuses.
+     */
+    protected function commit(string $direction, string $checkout, string $package): bool
     {
         $directory = $direction === 'push'
             ? $checkout.'/docs'
@@ -558,7 +671,7 @@ class SyncDocs extends Command
         if ($staged->getExitCode() === 0) {
             $this->line('  nothing to commit');
 
-            return;
+            return false;
         }
 
         $message = $direction === 'push'
@@ -574,5 +687,7 @@ class SyncDocs extends Command
             $push->mustRun();
             $this->line('  pushed');
         }
+
+        return true;
     }
 }
