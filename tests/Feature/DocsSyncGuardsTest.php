@@ -281,6 +281,51 @@ class DocsSyncGuardsTest extends TestCase
         chmod($directory.'/modified.md', 0644);
     }
 
+    public function test_a_page_it_cannot_remove_is_named_as_well(): void
+    {
+        $directory = sys_get_temp_dir().'/streams-rollback-'.uniqid('', true);
+        mkdir($directory, 0755, true);
+        $this->fixtures[] = $directory;
+
+        // A page this run created, in a directory that will not permit unlinking.
+        // This is the residue branch a permission error on a file cannot reach:
+        // unlink answers to the directory, not the file.
+        $pages = $directory.'/pages';
+        mkdir($pages, 0755, true);
+        file_put_contents($pages.'/created.md', 'a page this run created');
+        chmod($pages, 0555);
+
+        $residue = $this->rollback($pages, ['created' => null]);
+
+        $this->assertCount(1, $residue);
+        $this->assertStringContainsString('created.md', $residue[0]);
+        $this->assertStringContainsString('still there', $residue[0]);
+        $this->assertFileExists($pages.'/created.md');
+
+        chmod($pages, 0755);
+    }
+
+    public function test_a_write_that_claimed_success_and_left_nothing_is_named(): void
+    {
+        $directory = sys_get_temp_dir().'/streams-rollback-'.uniqid('', true);
+        mkdir($directory, 0755, true);
+        $this->fixtures[] = $directory;
+
+        // The case the exception branch cannot catch: a destination that accepts
+        // the write, reports success, and holds none of the bytes. A symlink to
+        // /dev/null is that shape — open() and write() both succeed, and nothing
+        // is ever there to read back.
+        symlink('/dev/null', $directory.'/hollow.md');
+
+        $residue = $this->rollback($directory, ['hollow' => 'the bytes that were there before']);
+
+        $this->assertCount(1, $residue);
+        $this->assertStringContainsString('hollow.md', $residue[0]);
+        $this->assertStringContainsString('still holds what this run wrote', $residue[0]);
+
+        $this->assertNotSame('the bytes that were there before', @file_get_contents($directory.'/hollow.md'));
+    }
+
     /**
      * Call the rollback the command uses, so its honesty is testable on its own.
      *
