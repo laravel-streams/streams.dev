@@ -1,0 +1,129 @@
+name: Docs proof drift
+
+# A fixture under `tests/fixtures/ancestry/` is true as of its `captured_at`, and
+# the PR gate can only ever ask it whether it agrees with itself: the recorded
+# objects re-hash to their own ids and the recorded parent walk still reaches the
+# claimed commit after upstream force-pushes the branch out from under both. Only
+# the remote can say whether a proof still holds, so this file asks it — once a
+# day, authenticated, and nowhere the PR gate can depend on it.
+#
+# `--check` clones the real remotes and re-runs the ancestry question with
+# `git merge-base`; it exits non-zero when a claim the docs make has become false
+# or when a fixture no longer proves the claim the tests rest on. It does not push
+# and does not open a pull request: `GITHUB_TOKEN` cannot trigger workflows with a
+# PR anyway, so the job goes red and leaves the re-recorded fixtures plus its own
+# report in an artifact for a person to send.
+#
+# Deliberately absent: `push` and `pull_request` triggers, and any line in ci.yml.
+# ci.yml is where the docs gate lives and where several branches collide at once;
+# keeping this job in its own file keeps it off that path, and keeps the PR gate
+# free of the one thing it must never gain — a network dependency. `tests/Unit/DocsProofDriftWorkflowTest`
+# guards both properties, because a trigger added by a well-meant edit is invisible
+# until it fails a pull request that had nothing to do with it.
+
+on:
+  schedule:
+    # 06:17 UTC daily. Off the hour on purpose: scheduled runs queue behind the
+    # on-the-hour crowd, and a drift check that starts late costs nothing.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-proof-drift-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  drift:
+    name: Re-verify recorded branch proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      # Actions does not put secrets in a `run:` step's environment unless the job
+      # maps them, so without this line the recorder would clone anonymously. That
+      # is not fatal (measured: git-protocol traffic does not spend the REST API's
+      # 60 requests per hour, which is what made run 46517841148 red), but a shared
+      # runner egress IP is exactly where abuse throttling bites, and the recorder
+      # also writes `source_run_url` from GITHUB_RUN_ID so evidence stays traceable.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: dom, intl, mbstring
+          coverage: none
+
+      # No `composer install`: this job reads git, not the framework. The recorder
+      # requires the two Support classes by path, and a dependency install would
+      # add a failure mode that has nothing to do with whether the proofs hold.
+      - name: The branch claims the docs gate rests on
+        run: php scripts/record-branch-ancestry.php --claims
+
+      - name: Re-derive them from the real remotes
+        shell: bash
+        run: |
+          set -o pipefail
+          php scripts/record-branch-ancestry.php --check | tee drift-report.txt
+
+      - name: Re-record, so a fix ships with the alarm
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          php scripts/record-branch-ancestry.php > re-record.txt 2>&1
+          status=$?
+          {
+            echo
+            if [ "$status" -ne 0 ]; then
+              echo "### The recorder refused to write these fixtures"
+              echo
+              echo 'That is the honest outcome: it will not record membership it cannot'
+              echo 'prove, so what is wrong is the claim, not the file. Either the docs'
+              echo 'row, the branch in `CommitProofs::claims()`, or the commit in'
+              echo '`composer.lock` needs correcting — then re-record.'
+            else
+              echo "### Fixtures re-recorded; the diff is in this run's artifact"
+              echo
+              echo 'Open a pull request with it. `source_run_url` in each file names this run.'
+              echo
+              echo '```'
+              git --no-pager diff --stat -- tests/fixtures/ancestry
+              echo '```'
+            fi
+            echo
+            echo '```'
+            cat re-record.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The failure is already recorded above; this step exists to explain it.
+          exit 0
+
+      - name: Report what was verified
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Docs proof drift ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+            echo
+            echo '```'
+            cat drift-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-proof-drift-${{ github.run_id }}
+          path: |
+            drift-report.txt
+            re-record.txt
+            tests/fixtures/ancestry
+          if-no-files-found: warn
+          retention-days: 90
