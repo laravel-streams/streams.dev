@@ -23,10 +23,15 @@ jobs:
           coverage: none
           tools: composer:v2
       - name: Install dependencies
-        # No --prefer-dist on purpose. composer.json maps `streams/*` to source, and
-        # DocsContentTest proves the locked Core commit is an ancestor of Core's `2.0`
-        # branch from vendor/streams/core/.git. A dist install has no .git there, so
-        # the docs governance tests only pass where a sibling checkout happens to exist.
+        # The suite has to pass with no network egress and no token, so nothing here may
+        # be installed in a shape a test can notice. Claims about other repositories are
+        # proved from fixtures committed with the tests and re-hashed with
+        # `git hash-object` (tests/fixtures/ancestry, tests/fixtures/registry);
+        # Http::preventStrayRequests() fails any test that reaches for a host instead.
+        # That makes --prefer-dist a free choice here: no test reads vendor/streams/*/.git
+        # any more. A fixture going stale is upstream news, not PR news, so drift belongs
+        # on a schedule; until that job exists, re-record with
+        # `php scripts/record-branch-ancestry.php`.
         run: composer install --no-interaction --no-progress
       - name: Prepare environment
         run: cp .env.example .env
