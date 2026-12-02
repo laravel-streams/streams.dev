@@ -6,6 +6,7 @@ use App\Console\Commands\SyncDocs;
 use App\Support\DocsGovernance;
 use App\Support\PackageDocs;
 use Illuminate\Support\Facades\Artisan;
+use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
@@ -268,72 +269,354 @@ class DocsSyncTest extends TestCase
 
     /**
      * The documented default invocation — `docs:sync pull`, no package argument
-     * — walks every package and applies each one completely before the next is
-     * planned. A later refusal cannot promise that the run wrote nothing, and on
-     * `--commit` it cannot promise that it committed nothing: the earlier package
-     * is already in the site repository's history. So the claim is bounded to the
-     * package that refused and the applied ones are named. Making the whole run
-     * transactional is a different design (t_b2aa3f1c); these two cases assert
-     * that the message matches the repository.
+     * — reads every package before it writes any of them. That ordering is what
+     * these cases pin down, because the two halves of it fail differently.
+     *
+     * A run that refuses in the advisory pass writes nothing at all, including
+     * for the packages that would have been fine: the point of reading first is
+     * that a refusal at `ui` used to print zero lines about `api`, `sdk`,
+     * `testing` and `client`, so half the documented scope went unexamined and
+     * the operator found one offender per run.
+     *
+     * A run that refuses in the apply pass has already applied a package, and on
+     * `--commit` already committed it. It cannot promise that the run wrote
+     * nothing, and it cannot promise that it committed nothing either. What it
+     * owes instead is the block: one truthful line per package, printed last.
+     * Making the whole run transactional is a different design (t_b2aa3f1c §4)
+     * and is not what these cases assert; they assert the message matches the
+     * repository.
      *
      * They read a real output buffer rather than expectsOutputToContain, because
      * Laravel's output mock lets one expectation satisfy one write, and a refusal
      * is a single multi-line write.
      */
-    public function test_a_refusal_after_another_package_was_synced_names_what_the_run_applied(): void
+    public function test_the_advisory_pass_names_every_offending_package_before_it_writes_any(): void
     {
         $root = $this->fixture('2.0', withUi: true);
         $this->removeFromPackage($root, 'helpers');
+        $policy = file_get_contents($root.'/site/core/policies.md');
         $ui = file_get_contents($root.'/site/ui/index.md');
+
+        // Two packages, two different refusals, one run. core has a page carrying
+        // a key only this site may set; ui has a page this site has never had.
+        file_put_contents(
+            $root.'/repo/docs/narrow.md',
+            "---\ntitle: Narrow\ntracking_task: 999\n---\n\nPackage narrow prose.\n"
+        );
+        $this->commit($root.'/repo');
 
         $output = $this->sync(['direction' => 'pull'], $root, $exit);
 
         $this->assertSame(SyncDocs::FAILURE, $exit);
 
-        // The two lines an operator reads last, byte for byte: the claim bounded
-        // to the refusing package, then the accounting for the rest of the run.
+        // The last thing the run writes is the account of all six, byte for byte,
+        // in the order they were asked for. The four with no checkout are named
+        // here as plainly as the two with content problems: that is the gap the
+        // advisory pass exists to close.
         $this->assertSame([
-            '  then sync again. Nothing was written for ui.',
-            '  Applied earlier in this run: core (written). Those changes stand.',
-        ], array_slice(explode("\n", trim($output)), -2));
+            'docs:sync stopped. 0 packages applied, 6 refused, 0 not evaluated.',
+            '  core     refused  narrow.md carries tracking_task and the page here has no value to restore it from.',
+            '  ui       refused  orphan.md has no page here to restore governance from.',
+            '  api      refused  No api checkout is on 1.0. Looked in <root>/absent/api.',
+            '  sdk      refused  No sdk checkout is on 1.0. Looked in <root>/absent/sdk.',
+            '  testing  refused  No testing checkout is on 1.0. Looked in <root>/absent/testing.',
+            '  client   refused  No client checkout is on master. Looked in <root>/absent/client.',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim($output)), -8));
 
-        // The unqualified sentence, period included, is the claim that was false.
-        $this->assertStringNotContainsString('Nothing was written.', $output);
+        // Both reports reached the operator, not only the first one.
+        $this->assertStringContainsString('Set tracking_task on the site page yourself.', $output);
+        $this->assertStringContainsString('docs:sync will not invent a status', $output);
 
-        // core really was applied, which is what the run reports rather than denies.
-        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
-
-        // ui really was not: no page created, no page touched.
-        $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
+        // Nothing was written, so the unqualified sentence above is true — and it
+        // is true of the tree as well as of the block.
+        $this->assertSame($policy, file_get_contents($root.'/site/core/policies.md'));
         $this->assertSame($ui, file_get_contents($root.'/site/ui/index.md'));
-
-        // `core (written)` and not `committed`: the site repo has only its fixture commit.
+        $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
         $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
     }
 
-    public function test_a_refusal_after_a_committed_package_names_the_commit_that_stands(): void
+    public function test_a_package_refused_in_the_apply_pass_is_reported_alongside_the_one_already_committed(): void
     {
-        $root = $this->fixture('2.0', withUi: true);
-        $this->removeFromPackage($root, 'helpers');
+        $root = $this->fixtureWithAllSixCheckouts(true);
 
         $output = $this->sync(['direction' => 'pull', '--commit' => true], $root, $exit);
 
         $this->assertSame(SyncDocs::FAILURE, $exit);
+
+        $sha = $this->shortHead($root.'/site');
+
+        // The commit the block names is the commit that exists.
+        $this->assertStringContainsString('core     applied  committed '.$sha, $output);
+
         $this->assertSame([
-            '  then sync again. Nothing was written for ui.',
-            '  Applied earlier in this run: core (written and committed). Those changes stand.',
-        ], array_slice(explode("\n", trim($output)), -2));
+            'docs:sync stopped. 1 package applied, 1 refused, 4 not evaluated.',
+            '  core     applied  committed <sha>  (2 pages)',
+            '  ui       refused  <root>/site/ui has uncommitted changes. Commit or stash them before syncing.',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice(explode("\n", trim(str_replace('committed '.$sha, 'committed <sha>', $output))), -10));
+
+        // The unqualified sentence is not in a run that wrote and committed pages.
         $this->assertStringNotContainsString('Nothing was written.', $output);
 
-        // The site repository carries that commit while the command exits failure.
-        // Naming it, instead of denying it, is what makes the refusal actionable.
+        // The commit the block claims is in the site repository's history, and the
+        // package that refused contributed nothing to it.
         $this->assertSame(
             "Sync core docs from the package repository.\nsync fixture",
             $this->gitLog($root.'/site')
         );
-
+        $this->assertStringNotContainsString('Sync ui docs', $this->gitLog($root.'/ui'));
+        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
         $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
-        $this->assertSame('sync fixture', $this->gitLog($root.'/ui'));
+    }
+
+    /**
+     * Without `--commit` the same run still applied core, and the block may not
+     * imply a commit it did not make: the disposition says `written, not
+     * committed` and prints no hash where one would have gone.
+     */
+    public function test_a_package_applied_without_a_commit_disclaims_the_commit_it_did_not_make(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(true);
+
+        $output = $this->sync(['direction' => 'pull'], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit);
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 1 refused, 4 not evaluated.',
+            '  core     applied  written, not committed  (2 pages)',
+            '  ui       refused  <root>/site/ui has uncommitted changes. Commit or stash them before syncing.',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  applied pages are written in their destination repository as the lines above',
+            '  record them, and this run will not undo them. Nothing was written for the',
+            '  packages listed as refused or not evaluated.',
+        ], array_slice(explode("\n", trim($output)), -10));
+
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // Written, and not committed: the file changed, the history did not.
+        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * The advisory pass may report; only the apply pass may write, and the apply
+     * pass plans again. A held plan is a claim about the tree it was read from,
+     * and every one of those trees has an upstream a third party can move.
+     *
+     * A test cannot race a real upstream, so this stands in for one: between the
+     * two plan() calls for core, a page arrives in the package repository and its
+     * page arrives on the site, each committed, which is the shape a fetch and
+     * merge would leave behind. The first plan cannot have seen them — they did
+     * not exist yet — so what this run writes is the proof of which plan it
+     * obeyed. A run that carried the advisory plan into the write would report
+     * two pages and leave `late.md` alone.
+     */
+    public function test_the_apply_pass_plans_again_and_the_second_plan_is_the_one_written(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $command = new class extends SyncDocs
+        {
+            /** @var (callable(): void)|null */
+            public $mutate = null;
+
+            /** @var list<list<string>> */
+            public array $plans = [];
+
+            /** @param  array{copy: list<string>, keep: list<string>}  $plan */
+            protected function plan(string $direction, string $package, string $from, string $to, ?string $page): array
+            {
+                $plan = parent::plan($direction, $package, $from, $to, $page);
+
+                if ($package === 'core') {
+                    $this->plans[] = $plan['copy'];
+                }
+
+                return $plan;
+            }
+
+            /**
+             * The gap between the passes is the whole subject of this case, so
+             * this is where upstream moves: after the advisory pass has read and
+             * checked every package, before the apply pass reads any of them.
+             *
+             * @param  list<string>  $names
+             * @return array<string, DocsSyncRefusal>
+             */
+            protected function advisoryPass(string $direction, array $names, bool $verbose): array
+            {
+                $refusals = parent::advisoryPass($direction, $names, $verbose);
+
+                if ($this->mutate !== null) {
+                    ($this->mutate)();
+                    $this->mutate = null;
+                }
+
+                return $refusals;
+            }
+        };
+
+        $command->mutate = function () use ($root): void {
+            // The page and its destination, each in its own commit: a page with
+            // no site page is refused, and a page the site has not committed is
+            // refused as well, so this is the only way upstream can be ahead.
+            file_put_contents($root.'/repo/docs/late.md', <<<'MD'
+                ---
+                title: Late
+                nav_title: Late
+                description: What late does.
+                section: packages
+                package: core
+                order: 9
+                tags:
+                    - late
+                ---
+
+                Package late prose.
+
+                MD);
+            $this->commit($root.'/repo');
+
+            file_put_contents($root.'/site/core/late.md', <<<'MD'
+                ---
+                title: Late
+                status: partial
+                tracking_task: 255
+                nav_title: Late
+                description: What streams.dev has verified about late.
+                section: packages
+                package: core
+                order: 9
+                tags:
+                    - late
+                editorial_status: reviewed
+                ---
+
+                Site late prose.
+
+                MD);
+            $this->commit($root.'/site');
+        };
+
+        $command->setLaravel($this->app);
+
+        $buffer = new BufferedOutput;
+
+        $run = $command->run(new ArrayInput(['direction' => 'pull']), $buffer);
+        $written = $buffer->fetch();
+
+        // Two plans for the one package, and only the second one knows the page.
+        $this->assertSame([['introduction', 'policies'], ['introduction', 'late', 'policies']], $command->plans, $written);
+        $this->assertSame(SyncDocs::SUCCESS, $run, $written);
+
+        // The list the apply pass wrote from contains the page, which is the
+        // second plan's list: the advisory pass had read core already, and had
+        // it driven the write the file below would still be the site's own.
+        $this->assertStringContainsString('copy late.md', $written);
+
+        // The page the first plan could not have known about is here, and it is
+        // the package's prose with this site's governance back: a title and
+        // description from upstream, the readiness marker and the task reference
+        // from here.
+        $this->assertSame(<<<'MD'
+            ---
+            title: Late
+            status: partial
+            tracking_task: 255
+            nav_title: Late
+            description: What late does.
+            section: packages
+            package: core
+            order: 9
+            tags:
+                - late
+            editorial_status: reviewed
+            ---
+
+            Package late prose.
+
+            MD, (string) file_get_contents($root.'/site/core/late.md'));
+    }
+
+    /**
+     * A run asked for all six packages: every checkout exists and every page
+     * pairs, so the advisory pass has nothing to refuse on anywhere.
+     *
+     * `$uiScratch` is the whole difference between the shapes a multi-package run
+     * can end in. A file in ui's destination that this run did not make dirty is
+     * refused by the apply pass and not by the advisory pass — cleanliness is a
+     * claim about the moment a write happens, not about the moment a plan was
+     * read — so passing it gives a run that applied one package and stopped, and
+     * omitting it gives a run that completes.
+     */
+    protected function fixtureWithAllSixCheckouts(bool $uiScratch): string
+    {
+        $root = $this->fixture('2.0', withUi: true);
+        $this->removeFromPackage($root, 'helpers');
+
+        // The fixture's stand-in ui page carries only a title, which is what the
+        // descriptive-key gate refuses. It has to look like the page the real
+        // package writes, or the advisory pass would stop here for a reason that
+        // has nothing to do with what these cases are about.
+        file_put_contents($root.'/ui/docs/index.md', <<<'MD'
+            ---
+            title: Index
+            nav_title: Index
+            description: What ui's index covers.
+            section: getting-started
+            package: ui
+            order: 1
+            tags:
+                - ui
+            ---
+
+            Package index prose.
+            MD);
+        unlink($root.'/ui/docs/orphan.md');
+        $this->commit($root.'/ui');
+
+        foreach (PackageDocs::PACKAGES as $name => $package) {
+            if (in_array($name, ['core', 'ui'], true)) {
+                continue;
+            }
+
+            // A real checkout with nothing to sync: it must clear the advisory
+            // pass, and it must not be the reason anything else is reported.
+            mkdir($root.'/'.$name.'/docs', 0777, true);
+            mkdir($root.'/site/'.$name, 0777, true);
+            file_put_contents($root.'/'.$name.'/README.md', ucfirst($name)." docs fixture.\n");
+            $this->gitInit($root.'/'.$name, $package['branch']);
+            putenv('STREAMS_'.strtoupper($name).'_PATH='.$root.'/'.$name);
+        }
+
+        if ($uiScratch) {
+            file_put_contents($root.'/site/ui/scratch.md', "Work in progress that belongs to someone else.\n");
+        }
+
+        return $root;
+    }
+
+    /**
+     * The short hash a run would have printed for the commit it just made. Not
+     * `head()`: Illuminate's TestCase already owns that name for HTTP requests.
+     */
+    protected function shortHead(string $directory): string
+    {
+        $process = new Process(['git', 'rev-parse', '--short', 'HEAD'], $directory);
+        $process->mustRun();
+
+        return trim($process->getOutput());
     }
 
     public function test_a_paired_page_reports_unchanged_after_a_round_trip(): void
