@@ -32,8 +32,16 @@ use Throwable;
  *     demand a hard-enforcement sentence the repo still does not provide — the
  *     guard would manufacture the very false guarantee it exists to prevent. Only
  *     a required status check can make a failing test block a merge, so only that
- *     is credited. None exists today, so no unqualified blocking claim may
- *     appear. Naming a mechanism is not claiming it is in force: that is why
+ *     is credited, and only when TWO things hold about it (both measured, review
+ *     round 2, where a reader that checked neither let a false hard claim ship
+ *     green): it must apply to the branch the sentence is about (TRUNK_BRANCHES —
+ *     a check a merge waits for on `release/2.0` says nothing about a merge into
+ *     `master`), and the check must be one a test produces (isTestCheck() —
+ *     protection requiring `Prettier` still lets a red test merge). A declaration
+ *     that names a check but fails either test is REPORTED, never credited, so the
+ *     safe direction is never "demand a stronger sentence from the doc". None
+ *     exists today, so no unqualified blocking claim may appear. Naming a
+ *     mechanism is not claiming it is in force: that is why
  *     "required status check" and "branch protection" are NOT veto phrases, and
  *     why a denial is read as a denial, so the file is free to keep stating the
  *     truth in the negative ("no required status checks", "will merge it if you
@@ -76,8 +84,72 @@ class AgentsCiClaimsTest extends TestCase
         '.github/branch-protection.json',
     ];
 
+    /**
+     * Controls for the test-check rule: checks that really exist in this ecosystem and
+     * that a failing PHP or JS test does NOT redden. Asserted as a set because a credit
+     * rule with no named negatives is not a rule — `Prettier` and `codeql` were both
+     * measured crediting "a failing test blocks the merge" before round 2, which is the
+     * shape of false claim this card exists to stop.
+     *
+     * @var list<string>
+     */
+    protected const NON_TEST_CHECKS = [
+        'Prettier',
+        'codeql',
+        'CodeQL / analyze',
+        'Check formatting',
+        'lint',
+        'latest',
+        'build / docs',
+        'license/cla',
+        'WIP',
+        'dependabot/alerts',
+    ];
+
     /** Keys inside such a file that could carry enforcement; see ::enforcementDeclarations(). */
     protected const ENFORCEMENT_KEYS = ['protection', 'branch_protection', 'required_status_checks', 'required_status_check'];
+
+    /**
+     * The branch or branches an AGENTS.md enforcement sentence is about, so a
+     * protection block can be asked "does this apply here?". `master` is the only
+     * long-lived branch (AGENTS.md, Branches) and settings-as-code files name the
+     * branch they protect, so a check required on `release/2.0` does not make
+     * "a failing test blocks the merge" true about the branch the doc describes.
+     *
+     * This is a vocabulary, decided here, and it is cross-checked rather than
+     * trusted: test_the_branch_and_check_vocabulary_agrees_with_the_workflows reddens
+     * if a workflow starts triggering on a branch outside this list, which is the
+     * moment the list has to be re-decided by a human. Deriving the answer from
+     * `git` or the API instead was rejected: those are environment facts, and a
+     * green suite must not depend on them (t_0fac07d5).
+     */
+    protected const TRUNK_BRANCHES = ['master', 'main'];
+
+    /** Keys of a settings-as-code document that map branch names to settings. */
+    protected const BRANCH_MAP_KEYS = ['branches', 'branches-ignore', 'branches_ignore'];
+
+    /**
+     * Top-level keys that are settings sections, never branch names, so a document's
+     * first key is not mistaken for a branch scope (`repository:` is not a branch
+     * that a merge waits on).
+     */
+    protected const SETTINGS_SECTIONS = [
+        'repository', 'labels', 'milestones', 'collaborators', 'teams', 'environments',
+        'projects', 'security_and_analysis', 'pages', 'settings', 'rulesets', 'rules',
+    ];
+
+    /**
+     * A required status check only blocks a merge on a failing test if the check IS
+     * the test run, so a context has to say "test" somewhere to make an enforcement
+     * sentence true. Matched on word boundaries: `Prettier` (measured, review round
+     * 2 — it credited the hard claim) and `latest` contain the letters but not the
+     * word. A check named after one of this repo's own jobs is credited separately,
+     * by testCheckNames(), which derives the names from the workflows.
+     */
+    protected const TEST_CHECK_TOKENS = [
+        'test', 'tests', 'testing', 'suite', 'spec', 'phpunit', 'pest', 'jest',
+        'vitest', 'codeception', 'behat', 'playwright', 'cypress',
+    ];
 
     /**
      * Where a protection block lists the checks a merge has to wait for. This is
@@ -157,9 +229,9 @@ class AgentsCiClaimsTest extends TestCase
     ];
 
     /**
-     * Documents that DO declare enforcement: every one of them lists a status
-     * check a merge must wait for. If the reader stops crediting these, join 1 can
-     * never see protection land and the enforcement join goes quietly blind.
+     * Documents that DO declare enforcement: each lists a check a test produces, on a
+     * branch a merge actually lands on. If the reader stops crediting these, join 1
+     * can never see protection land and the enforcement join goes quietly blind.
      *
      * @var array<string, array{yaml: string, json?: bool, contexts: list<string>}>
      */
@@ -191,26 +263,143 @@ class AgentsCiClaimsTest extends TestCase
                 YAML,
             'contexts' => ['PHP test suite', 'JS suite'],
         ],
-        'a flat required_status_checks list' => [
+        'a formatter next to the test check does not blind it' => [
+            'yaml' => <<<'YAML'
+                branches:
+                  master:
+                    protection:
+                      required_status_checks:
+                        contexts:
+                          - Prettier
+                          - PHP test suite
+                YAML,
+            'contexts' => ['Prettier', 'PHP test suite'],
+        ],
+        'a branch pattern that covers the trunk' => [
+            'yaml' => <<<'YAML'
+                branches:
+                  '*':
+                    protection:
+                      required_status_checks:
+                        contexts:
+                          - PHP test suite
+                YAML,
+            'contexts' => ['PHP test suite'],
+        ],
+        'the check named by the job id, and with a matrix suffix' => [
+            'yaml' => <<<'YAML'
+                branches:
+                  master:
+                    protection:
+                      required_status_checks:
+                        contexts:
+                          - php
+                          - PHP test suite (8.2)
+                YAML,
+            'contexts' => ['php', 'PHP test suite (8.2)'],
+        ],
+        'a test-named check no workflow produces yet is credited, with an advisory' => [
+            'yaml' => <<<'YAML'
+                branches:
+                  main:
+                    protection:
+                      required_status_checks:
+                        contexts:
+                          - test
+                YAML,
+            'contexts' => ['test'],
+            'advisory' => 'is not a check any workflow in this repo produces',
+        ],
+        'the singular key, in JSON' => [
+            'json' => true,
+            'yaml' => '{"master":{"required_status_check":{"contexts":["PHP test suite"]}}}',
+            'contexts' => ['PHP test suite'],
+        ],
+    ];
+
+    /**
+     * Documents that name a required status check and STILL cannot make "a failing
+     * test blocks the merge" true. Round 2 measured all three shapes credited by the
+     * reader that only asked "is required_status_checks non-empty?", which let a false
+     * hard-enforcement claim ship green — and, with the honest prose in place, reddened
+     * the guard demanding that exact fabrication:
+     *
+     *  - protection on a branch other than the trunk (release/2.0),
+     *  - a required check that is not a test run (Prettier, codeql),
+     *  - required checks that name no branch at all.
+     *
+     * Each is uncredited AND reported with the reason, so `report` is the substring the
+     * maintainer has to be given to fix it. The third case is the reviewer's open
+     * question — "credit or report, your call, but assert it" — and the call is REPORT:
+     * a document that never says which branch it protects cannot be what makes a
+     * sentence about merging into `master` true, and crediting it would let a settings
+     * file that no tool applies (probot and the REST API both key protection per
+     * branch) force the false sentence into the doc. Reporting costs nothing: with the
+     * honest prose in place these states stay green.
+     *
+     * @var array<string, array{yaml: string, report: string}>
+     */
+    protected const ENFORCEMENT_UNCREDITED = [
+        'protection on a branch nobody merges into' => [
+            'yaml' => <<<'YAML'
+                branches:
+                  release/2.0:
+                    protection:
+                      required_status_checks:
+                        strict: true
+                        contexts:
+                          - PHP test suite
+                YAML,
+            'report' => 'release/2.0',
+        ],
+        'a required check that is a formatter' => [
+            'yaml' => <<<'YAML'
+                branches:
+                  master:
+                    protection:
+                      required_status_checks:
+                        contexts:
+                          - Prettier
+                YAML,
+            'report' => 'Prettier',
+        ],
+        'two required checks, neither a test' => [
+            'yaml' => <<<'YAML'
+                branches:
+                  main:
+                    protection:
+                      required_status_checks:
+                        contexts:
+                          - codeql
+                          - Prettier
+                YAML,
+            'report' => 'codeql',
+        ],
+        'required checks that name no branch' => [
             'yaml' => <<<'YAML'
                 required_status_checks:
                   - PHP test suite
                 YAML,
-            'contexts' => ['PHP test suite'],
+            'report' => 'branch',
         ],
-        'contexts keyed by check name' => [
+        'a protection block that names no branch' => [
+            'yaml' => <<<'YAML'
+                protection:
+                  required_status_checks:
+                    strict: true
+                    contexts:
+                      - PHP test suite
+                YAML,
+            'report' => 'branch',
+        ],
+        'contexts keyed by name under a branch-less protection block' => [
             'yaml' => <<<'YAML'
                 protection:
                   required_status_checks:
                     contexts:
                       PHP test suite: true
                 YAML,
-            'contexts' => ['PHP test suite'],
-        ],
-        'the singular key, in JSON' => [
-            'json' => true,
-            'yaml' => '{"master":{"required_status_check":{"contexts":["PHP test suite"]}}}',
-            'contexts' => ['PHP test suite'],
+            'report' => 'branch',
         ],
     ];
 
@@ -360,20 +549,38 @@ class AgentsCiClaimsTest extends TestCase
     /**
      * Without one of these in the sentence, nothing is being claimed about CI.
      *
-     * `job`, `build`, `runner` and `step` are here because that is how this repo
-     * names its gate: the replacement prose agreed on laravel-streams/streams.dev#71
-     * reads "`npm run test:js` is gated by the same job", and with only
+     * `job`, `build` and `runner` are here because that is how this repo names its gate:
+     * the replacement prose agreed on laravel-streams/streams.dev#71 reads "`npm run
+     * test:js` is gated by the same job", and with only
      * "ci|ci.yml|github|actions|workflow|workflows|pipeline" accepted, that sentence
      * produced no claim at all — the guard was blind in the maintainers' own wording
      * (measured, review round 1). Widened by audit, not by taste: against today's
-     * AGENTS.md these nouns add zero
-     * gating claims and zero vocabulary demands. `check`/`checks` are deliberately NOT
-     * referents — they appear in honest prose that claims nothing. Measured by adding
-     * `checks?` to this very regex: the corpus test reddens on
-     * "A failing test reddens that branch's PHP test suite check." read as a claim
-     * that the `php test suite` is gated by a referent called "check".
+     * AGENTS.md these nouns add zero gating claims and zero vocabulary demands.
+     *
+     * Two nouns were measured and left OUT, both for the same reason — they read a true
+     * sentence as a claim, which is how a guard becomes a churn magnet:
+     *  - `check`/`checks`: "A failing test reddens that branch's PHP test suite check."
+     *    reads as a claim that CI runs the php suite. Measured by adding `checks?` here:
+     *    the corpus test reddens on exactly that sentence.
+     *  - `step`/`steps` (added by round 1's widening, removed after round 2 measured it):
+     *    "these steps" points at the bullet list on screen, not at CI, and made true
+     *    sentences like "Follow these steps to run the js suite locally." read as "CI runs
+     *    the js suite". Dropping it was re-measured: the one false positive that is a CI
+     *    referent only through `steps` clears, no true detection is lost, the file as
+     *    pushed stays green.
+     *
+     * Two false positives survive this narrowing and are NOT fixed, because the only
+     * measured fix (treating a negator that appears after the verb as negating) reddens
+     * the file as pushed AND the true claim once #71 lands:
+     *  - "`npm run test:js` is not gated by CI. It is listed here so you know the steps
+     *    to run it locally."
+     *  - "CI runs the PHP test suite. It does not run the js suite."
+     * Both read as a claim that CI runs the js suite. They are true sentences today, so
+     * a rewrite that lands either one reddens this guard and needs a human to re-decide
+     * the reader — that is the cost of the join, and it is recorded here rather than
+     * discovered by whoever edits the bullet.
      */
-    protected const CI_REFERENT = '/\b(?:ci|ci\.yml|github|actions|workflow|workflows|pipeline|jobs?|builds?|runners?|steps?)\b/i';
+    protected const CI_REFERENT = '/\b(?:ci|ci\.yml|github|actions|workflow|workflows|pipeline|jobs?|builds?|runners?)\b/i';
 
     /**
      * "Gated" asserts a gate all by itself, so a sentence can be about CI without
@@ -479,10 +686,45 @@ class AgentsCiClaimsTest extends TestCase
 
             $this->assertNotSame(
                 [],
-                $this->protectionWithoutChecks($decoded),
+                $this->uncreditedDeclarations($decoded),
                 "the artifact reader had nothing to say about \"{$label}\". Protection is switched on there, and a ".
                 'maintainer needs to be told to name the check, not left guessing why the guard still reads the '.
                 'repo as unguarded.'
+            );
+        }
+
+        // RC-1, round 2: a non-empty required_status_checks is still not enough, and
+        // two of these three states let a FALSE hard claim ship green.
+        foreach (static::ENFORCEMENT_UNCREDITED as $label => $fixture) {
+            $decoded = $this->decodeEnforcementSource('.github/settings.yml', $fixture['yaml']);
+
+            $this->assertNotNull($decoded, "\"{$label}\" did not decode, so neither verdict could be reached");
+
+            $this->assertSame(
+                [],
+                $this->enforcementDeclarations($decoded),
+                "the artifact reader credited \"{$label}\" as enforcement. A check required on another branch, or a ".
+                'check that is not a test run, or checks with no branch, does not make "a failing test blocks the '.
+                'merge" true about this repo — crediting it demands that false sentence out of AGENTS.md.'
+            );
+
+            $reported = $this->uncreditedDeclarations($decoded);
+            $this->assertNotSame(
+                [],
+                $reported,
+                "\"{$label}\" is neither credited nor reported, so a maintainer who lands it gets no reason and no fix."
+            );
+            $this->assertStringContainsString(
+                $fixture['report'],
+                implode("\n", $reported),
+                "the report for \"{$label}\" does not name \"{$fixture['report']}\", so it cannot be acted on."
+            );
+
+            // And it reaches join 1 as nothing, which is the value the test reads.
+            $this->assertSame(
+                [],
+                $this->artifactsFor($decoded, '.github/settings.yml'),
+                "\"{$label}\" reached join 1 as an enforcement artifact."
             );
         }
 
@@ -505,6 +747,17 @@ class AgentsCiClaimsTest extends TestCase
                     "\"{$label}\" requires the \"{$context}\" check and the message did not name it."
                 );
             }
+
+            if (isset($fixture['advisory'])) {
+                $this->assertStringContainsString(
+                    $fixture['advisory'],
+                    implode(' | ', $declarations),
+                    "\"{$label}\" names a check no workflow produces and the credit was silent about it. The credit is "
+                    .'right (protection naming a test check is what makes the sentence true) but the name has to be '
+                    .'cross-checked against the jobs this repo runs, or a settings file pointing at a check that does '
+                    .'not exist reads as a wall.'
+                );
+            }
         }
 
         // JSON and YAML must not be judged by different rules.
@@ -513,6 +766,76 @@ class AgentsCiClaimsTest extends TestCase
             'unparseable JSON has to be reported, not credited'
         );
     }
+
+    public function test_the_branch_and_check_vocabulary_agrees_with_the_workflows(): void
+    {
+        // TRUNK_BRANCHES and the test-check vocabulary are decisions (a settings file
+        // cannot tell you which branch AGENTS.md means by "the merge"), so they are
+        // cross-checked against the repo's own statement of what gates where, instead of
+        // trusted. Both directions are asserted: a list that silently stops matching
+        // reality is the same silent-staleness failure this card was filed for.
+
+        // 1. Every branch a workflow triggers on has to be a branch the credit rule is
+        //    willing to call "the branch a merge lands on". If CI starts gating a branch
+        //    outside this list, the list is stale and a human has to re-decide it.
+        $triggered = $this->workflowTriggerBranches();
+
+        $this->assertNotEmpty(
+            $triggered,
+            'no workflow names a branch in its push/pull_request trigger, so this cross-check reads nothing and the '.
+            'branch vocabulary is untested.'
+        );
+
+        foreach ($triggered as $branch) {
+            $this->assertTrue(
+                $this->branchCoversTrunk($branch),
+                'a workflow triggers on "'.$branch.'", which TRUNK_BRANCHES ('.implode(', ', static::TRUNK_BRANCHES).
+                ') does not cover, so protection naming a check on that branch would be reported rather than credited. '.
+                'Re-decide TRUNK_BRANCHES — do not edit this assertion.'
+            );
+        }
+
+        // 2. The credit rule has to recognise THIS repo's real check, not just fixture
+        //    names. ci.yml's test job is what a required status check would name.
+        $names = $this->checkNamesOfTestJobs();
+
+        $this->assertNotEmpty(
+            $names,
+            'no workflow job was read as running a test suite, so a required status check naming one of them would '.
+            'never be credited — join 1 would be blind to the protection it exists to notice.'
+        );
+
+        foreach ($names as $name) {
+            $this->assertTrue(
+                $this->isTestCheck($name),
+                'the reader derived "'.$name.'" from a job that runs a suite and then refused to credit it.'
+            );
+        }
+
+        // 3. Controls, so the rule is a filter and not a yes-machine. Both were measured
+        //    crediting the hard claim before round 2.
+        foreach (static::NON_TEST_CHECKS as $notATest) {
+            $this->assertFalse(
+                $this->isTestCheck($notATest),
+                '"'.$notATest.'" is not a check a failing test reddens, and crediting it is what let the false hard '.
+                'claim ship green.'
+            );
+        }
+
+        // 4. Branch matching, both directions.
+        foreach (['master', 'main', '*', 'refs/heads/master', 'master*'] as $covers) {
+            $this->assertTrue($this->branchCoversTrunk($covers), '"'.$covers.'" covers the trunk, reader says no');
+        }
+
+        foreach (['release/2.0', 'feature/x', 'dependabot/npm_and_yarn', '2.0'] as $misses) {
+            $this->assertFalse(
+                $this->branchCoversTrunk($misses),
+                '"'.$misses.'" is not a branch a merge into the trunk waits on, and crediting it was measured green '
+                .'with a false claim in it.'
+            );
+        }
+    }
+
 
     public function test_the_enforcement_detector_flags_the_false_claim_and_ignores_the_true_ones(): void
     {
@@ -625,6 +948,50 @@ class AgentsCiClaimsTest extends TestCase
             'a suite claimed gated by the job has to disagree with a job that never runs it'
         );
         $this->assertSame([], $this->gatedButNotActuallyRun($byJob, $jsRun));
+
+        // The two file states this card turns on, asserted at reader level against the
+        // CI_REFERENT narrowing in the same commit (round 2 asked for both to be asserted
+        // beside any change to that regex). Their file-level half — whether the real
+        // ci.yml backs the sentence — is what the two join-2 tests judge; a test may not
+        // write into .github/workflows/ to fake a step, so the seeded-file proof of those
+        // two cases lives in the matrix attached to the PR, not here.
+        foreach ([
+            'master as pushed, js not gated' => [
+                '`npm run test:js` is **not** gated by CI yet — run it yourself until it is.', 'ungated',
+            ],
+            'the #71 wording, once the step exists' => [
+                '`npm run test:js` is gated by the same job since 9c5312a.', 'gated',
+            ],
+        ] as $label => [$sentence, $direction]) {
+            $claims = $this->suiteClaims([$sentence]);
+
+            $this->assertNotEmpty(
+                $claims['js suite'][$direction],
+                "the reader stopped reading \"{$label}\" — the guard went blind on the sentence it was filed for."
+            );
+
+            $this->assertSame(
+                [],
+                $claims['js suite'][$direction === 'gated' ? 'ungated' : 'gated'],
+                "the reader read \"{$label}\" in both directions, so every workflow would disagree with it."
+            );
+        }
+
+        // And the sentence round 2 measured as a false positive through `steps?` reads as
+        // nothing now: instructions about the bullet list are not claims about CI.
+        foreach ([
+            'Follow these steps to run the js suite locally.',
+            'These steps run php artisan test for you.',
+        ] as $sentence) {
+            $claims = $this->suiteClaims([$sentence]);
+
+            $this->assertSame(
+                [],
+                $claims['php suite']['gated'] + $claims['php suite']['ungated'] +
+                $claims['js suite']['gated'] + $claims['js suite']['ungated'],
+                "\"{$sentence}\" is an instruction, and reading it as a gating claim makes the guard jump on true prose."
+            );
+        }
 
         // "gated" on its own already asserts a gate exists.
         $bareGated = $this->suiteClaims(['`npm run test:js` is gated now.']);
@@ -826,11 +1193,11 @@ class AgentsCiClaimsTest extends TestCase
     /**
      * Every candidate path, decoded and judged, whether or not it enforces — so a
      * failure message can say what it found instead of only what it did not. A file
-     * that merely exists contributes nothing; so does one that switches protection
-     * on without naming a check. Both are still described, because "not found" has
-     * already sent one reviewer down the wrong path.
+     * that merely exists contributes nothing; so does one whose protection is on the
+     * wrong branch, requires only a formatter, or never names a branch. All are still
+     * described, because "not found" has already sent one reviewer down the wrong path.
      *
-     * @return list<array{path: string, exists: bool, declarations: list<string>, unprotected: list<string>, note: string}>
+     * @return list<array{path: string, exists: bool, declarations: list<string>, reported: list<string>, note: string}>
      */
     protected function enforcementSources(): array
     {
@@ -842,7 +1209,7 @@ class AgentsCiClaimsTest extends TestCase
             if (! is_file($path)) {
                 $sources[] = [
                     'path' => $relative, 'exists' => false, 'declarations' => [],
-                    'unprotected' => [], 'note' => '',
+                    'reported' => [], 'note' => '',
                 ];
 
                 continue;
@@ -855,7 +1222,7 @@ class AgentsCiClaimsTest extends TestCase
                     'path' => $relative,
                     'exists' => true,
                     'declarations' => [],
-                    'unprotected' => [],
+                    'reported' => [],
                     'note' => 'it is present but is not a readable mapping, so nothing can be credited from it',
                 ];
 
@@ -868,18 +1235,37 @@ class AgentsCiClaimsTest extends TestCase
                 'path' => $relative,
                 'exists' => true,
                 'declarations' => $read['credited'],
-                'unprotected' => $read['unprotected'],
+                'reported' => $read['reported'],
                 'note' => match (true) {
                     $read['credited'] !== [] => '',
-                    $read['unprotected'] !== [] => 'it switches protection on without naming a check a merge waits '
-                        .'for, so a red test would still merge; name the check (e.g. required_status_checks: '
-                        .'{contexts: [<job name>]}) if a failing test is meant to block a merge',
+                    $read['reported'] !== [] => 'it says all this and still lets a red test merge: '.
+                        implode('; ', $read['reported']),
                     default => 'it is present but requires no status check, so it cannot block a merge',
                 },
             ];
         }
 
         return $sources;
+    }
+
+    /**
+     * What one decoded document contributes to join 1's ledger: an artifact only when it
+     * CREDITS. Asserting this is empty for the uncredited fixtures is the strongest form
+     * of "presence is not content" — it is the value join 1 actually reads, not just the
+     * helper that formats it.
+     *
+     * @param  array<array-key, mixed>|null  $decoded
+     * @return list<array{path: string, declarations: list<string>}>
+     */
+    protected function artifactsFor(?array $decoded, string $relative): array
+    {
+        if ($decoded === null) {
+            return [];
+        }
+
+        $credited = $this->readEnforcementDocument($decoded)['credited'];
+
+        return $credited === [] ? [] : [['path' => $relative, 'declarations' => $credited]];
     }
 
     /**
@@ -908,25 +1294,29 @@ class AgentsCiClaimsTest extends TestCase
 
     /**
      * Walk a decoded settings document and split it into what it CREDITS and what it
-     * only SWITCHES ON. Comments cannot reach here — this walks parsed structure,
-     * never raw text — and a `protection: false` or an empty
-     * `required_status_checks` contributes nothing to either list.
+     * only REPORTS. Comments cannot reach here — this walks parsed structure, never
+     * raw text — and a `protection: false` or an empty `required_status_checks`
+     * contributes nothing to either list.
      *
-     * Credited = a path that NAMES at least one check a merge waits for. That is the
-     * only thing that can make "a failing test blocks the merge" true, so it is the
-     * only thing join 1 may demand a sentence about.
+     * Credited = a path that NAMES at least one check a test produces, on a branch the
+     * repo merges into. Those are the only two conditions that can make "a failing test
+     * blocks the merge" true, so they are the only things join 1 may demand a sentence
+     * about (see judgeStatusChecks(), and RULE 1 above for why both were measured).
      *
-     * Switched on = protection exists but names no check (a bare `true`, or a block
-     * requiring only reviews/signatures/up-to-date branches). Reported, never
-     * credited: crediting it would manufacture the false guarantee this card files.
+     * Reported = everything else that looks like enforcement: protection switched on
+     * without naming a check, a check required on the wrong branch, a required check
+     * that is not a test run, or checks with no branch. Reported is never credited, so
+     * an unreadable declaration can only ever cost a maintainer a settings edit — it
+     * can never force a hard-enforcement sentence out of AGENTS.md.
      *
      * @param  array<array-key, mixed>  $node
-     * @return array{credited: list<string>, unprotected: list<string>}
+     * @param  list<array-key>  $keys  the keys above $node, root first
+     * @return array{credited: list<string>, reported: list<string>}
      */
-    protected function readEnforcementDocument(array $node, string $trail = ''): array
+    protected function readEnforcementDocument(array $node, string $trail = '', array $keys = []): array
     {
         $credited = [];
-        $unprotected = [];
+        $reported = [];
 
         foreach ($node as $key => $value) {
             $path = is_string($key)
@@ -937,20 +1327,250 @@ class AgentsCiClaimsTest extends TestCase
                 $contexts = $this->requiredStatusChecks($value);
 
                 if ($contexts !== null && $contexts !== []) {
-                    $credited[] = $path.' requires '.implode(', ', array_map(static fn (string $c): string => '"'.$c.'"', $contexts));
+                    $verdict = $this->judgeStatusChecks($path, $keys, $contexts);
+
+                    if ($verdict['credit'] !== null) {
+                        $credited[] = $verdict['credit'];
+                    } else {
+                        $reported[] = $verdict['report'];
+                    }
                 } elseif ($this->switchesProtectionOn($value)) {
-                    $unprotected[] = $path.' is switched on without naming a check';
+                    $reported[] = $path.' is switched on without naming a check';
                 }
             }
 
             if (is_array($value)) {
-                $deeper = $this->readEnforcementDocument($value, $path);
+                $deeper = $this->readEnforcementDocument($value, $path, [...$keys, $key]);
                 $credited = array_merge($credited, $deeper['credited']);
-                $unprotected = array_merge($unprotected, $deeper['unprotected']);
+                $reported = array_merge($reported, $deeper['reported']);
             }
         }
 
-        return ['credited' => $credited, 'unprotected' => $unprotected];
+        return ['credited' => $credited, 'reported' => $reported];
+    }
+
+    /**
+     * May this declaration make an enforcement sentence true?
+     *
+     * Returns exactly one of `credit` / `report`. Three questions, in the order a
+     * maintainer reading a settings file would ask them:
+     *
+     *  1. WHICH BRANCH? `branches.<name>.protection...` and `<name>.protection...` are
+     *     the two shapes settings-as-code tools use (probot, and the branch-protection
+     *     GitHub Action). A name outside TRUNK_BRANCHES protects a branch nobody merges
+     *     into; no name at all protects nothing in particular. Round 2 measured a
+     *     `release/2.0` block credited and the false hard claim shipping green.
+     *  2. IS THE CHECK A TEST? See isTestCheck(). `Prettier` required on `master` was
+     *     measured credited by the same reader, and a formatter never reddens on a
+     *     failing test.
+     *  3. Otherwise credit, naming the branch and every check, so the message says what
+     *     the repo now provides.
+     *
+     * @param  list<array-key>  $keys  keys above the declaration, root first
+     * @param  list<string>  $contexts
+     * @return array{credit: string|null, report: string|null}
+     */
+    protected function judgeStatusChecks(string $path, array $keys, array $contexts): array
+    {
+        $named = implode(', ', array_map(static fn (string $c): string => '"'.$c.'"', $contexts));
+        $branch = $this->branchScope($keys);
+
+        if ($branch === null) {
+            return [
+                'credit' => null,
+                'report' => $path.' requires '.$named.' without naming a branch, so nothing here says which branch a '
+                    .'merge waits on. Protection is per branch: write it as branches.'
+                    .implode('|', static::TRUNK_BRANCHES).'.protection.required_status_checks.contexts',
+            ];
+        }
+
+        if (! $this->branchCoversTrunk($branch)) {
+            return [
+                'credit' => null,
+                'report' => $path.' requires '.$named.' on branch "'.$branch.'", which is not the branch this repo '
+                    .'merges into ('.implode(', ', static::TRUNK_BRANCHES).'), so a merge into the trunk still waits '
+                    .'for nothing',
+            ];
+        }
+
+        $tests = array_values(array_filter($contexts, fn (string $c): bool => $this->isTestCheck($c)));
+
+        if ($tests === []) {
+            return [
+                'credit' => null,
+                'report' => $path.' requires only '.$named.' on "'.$branch.'", and none of those is a check a test in '
+                    .'this repo produces ('.implode(', ', $this->checkNamesOfTestJobs())
+                    .' are the checks its workflows name), so a failing test does not block it',
+            ];
+        }
+
+        // Credit, plus one advisory. A check can be named before this repo's workflows
+        // produce it — `test` here, or "Playwright suite" the week before the step lands
+        // — and protection naming a test check is what makes the sentence true, so the
+        // credit stands. But the name is cross-checked and, if no job produces it, said
+        // out loud: a settings file pointing at a check that does not exist blocks
+        // nothing, and a maintainer should see that from the guard rather than from a
+        // merge that went through anyway. The advisory never reddens on its own (join 1
+        // reddens only when NOTHING is credited), so it costs no false red.
+        $produced = $this->checkNamesOfTestJobs();
+        $unproduced = array_values(array_filter(
+            $tests,
+            static fn (string $c): bool => ! in_array(
+                strtolower(preg_replace('/\s*\([^()]*\)$/', '', trim($c)) ?? trim($c)),
+                $produced,
+                true
+            )
+        ));
+
+        $credit = $path.' requires '.$named.' on "'.$branch.'"';
+
+        if ($unproduced !== []) {
+            $credit .= ' — NOTE: '.implode(', ', array_map(static fn (string $c): string => '"'.$c.'"', $unproduced))
+                .' is not a check any workflow in this repo produces (its test jobs are named: '
+                .implode(', ', $produced).'), so verify the name before relying on it';
+        }
+
+        return ['credit' => $credit, 'report' => null];
+    }
+
+    /**
+     * Which branch a declaration protects, from the keys above it, or null when the
+     * document never says. Shapes read: `branches.<name>.protection` (probot's
+     * repo-settings layout) and `<name>.protection` at the root (the branch-protection
+     * action's input file). Anything else — a settings section, a list, a
+     * branch-less `protection` block — is no branch scope.
+     *
+     * @param  list<array-key>  $keys
+     */
+    protected function branchScope(array $keys): ?string
+    {
+        $scope = null;
+
+        foreach ($keys as $depth => $key) {
+            if (! is_string($key)) {
+                continue; // inside a list: a shape this reader cannot resolve
+            }
+
+            $name = strtolower($key);
+
+            if (in_array($name, static::BRANCH_MAP_KEYS, true)) {
+                $scope = 'branches'; // the next key is the branch name
+            } elseif ($scope === 'branches') {
+                $scope = $name;
+            } elseif ($depth === 0
+                && ! in_array($name, static::SETTINGS_SECTIONS, true)
+                && ! in_array($name, static::BRANCH_MAP_KEYS, true)
+                && ! in_array($name, static::ENFORCEMENT_KEYS, true)
+                && ! in_array($name, static::STATUS_CHECK_LIST_KEYS, true)) {
+                $scope = $name; // <branch>: protection: ... at the root
+            }
+        }
+
+        if ($scope === null || $scope === 'branches' || in_array($scope, static::SETTINGS_SECTIONS, true)) {
+            return null;
+        }
+
+        return $scope;
+    }
+
+    /**
+     * Does a branch name or pattern from a settings file cover a branch this repo
+     * merges into? Patterns are matched with fnmatch, because that is what GitHub's
+     * own branch patterns mean (`*`, `master*`, `release/**`).
+     */
+    protected function branchCoversTrunk(string $branch): bool
+    {
+        $branch = strtolower($branch);
+        $branch = str_starts_with($branch, 'refs/heads/') ? substr($branch, 11) : $branch;
+
+        foreach (static::TRUNK_BRANCHES as $trunk) {
+            if ($branch === strtolower($trunk) || fnmatch($branch, strtolower($trunk))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Is this required context a check that reddens when a test fails? Either it names
+     * a job that runs a suite in this repo's workflows (that is what a required context
+     * IS — a job's display name, with a ` (variant)` suffix for a matrix job), or it
+     * says test/suite/spec on a word boundary. `Prettier`, `codeql` and `latest` fail
+     * both, which is the point: a check that never reads a test result cannot make "a
+     * failing test blocks the merge" true.
+     */
+    protected function isTestCheck(string $context): bool
+    {
+        $name = trim(strtolower($context));
+        $name = preg_replace('/\s*\([^()]*\)$/', '', $name) ?? $name; // drop a matrix suffix
+
+        if (in_array($name, $this->checkNamesOfTestJobs(), true)) {
+            return true;
+        }
+
+        foreach (static::TEST_CHECK_TOKENS as $token) {
+            if (preg_match('/\b'.preg_quote($token, '/').'\b/i', $name)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The check names this repo's own workflows produce: every job that runs one of the
+     * SUITES commands, by job id and by display name (lower-cased), because GitHub's
+     * required-status-check context is the job's name when it has one and its id when
+     * it does not. Derived, never hardcoded, so renaming or adding a test job keeps join
+     * 1 able to read the protection that would name it.
+     *
+     * @return list<string>
+     */
+    protected function checkNamesOfTestJobs(): array
+    {
+        $names = [];
+
+        foreach ($this->workflowFiles() as $file) {
+            $parsed = Yaml::parseFile($file);
+
+            if (! is_array($parsed)) {
+                continue;
+            }
+
+            foreach (($parsed['jobs'] ?? []) as $jobId => $job) {
+                if (! is_array($job)) {
+                    continue;
+                }
+
+                $commands = strtolower(implode("\n", array_map(
+                    static fn (array $step): string => isset($step['run']) && is_string($step['run']) ? $step['run'] : '',
+                    array_filter((array) ($job['steps'] ?? []), static fn (mixed $step): bool => is_array($step))
+                )));
+
+                $runsTests = false;
+
+                foreach (static::SUITES as $vocab) {
+                    foreach ($vocab['ci'] as $invocation) {
+                        if (str_contains($commands, $invocation)) {
+                            $runsTests = true;
+                        }
+                    }
+                }
+
+                if (! $runsTests) {
+                    continue;
+                }
+
+                $names[] = strtolower((string) $jobId);
+
+                if (isset($job['name']) && is_string($job['name']) && trim($job['name']) !== '') {
+                    $names[] = strtolower(trim($job['name']));
+                }
+            }
+        }
+
+        return array_values(array_unique($names));
     }
 
     /**
@@ -965,15 +1585,16 @@ class AgentsCiClaimsTest extends TestCase
     }
 
     /**
-     * Protection the repo switched on without naming a check — reported in failure
-     * messages so a maintainer can see what to write, never credited as enforcement.
+     * Enforcement the repo declares but that cannot make a hard-enforcement sentence
+     * true — reported in failure messages so a maintainer can see what to write, never
+     * credited as enforcement.
      *
      * @param  array<array-key, mixed>  $node
      * @return list<string>
      */
-    protected function protectionWithoutChecks(array $node): array
+    protected function uncreditedDeclarations(array $node): array
     {
-        return $this->readEnforcementDocument($node)['unprotected'];
+        return $this->readEnforcementDocument($node)['reported'];
     }
 
     /**
@@ -1291,6 +1912,52 @@ class AgentsCiClaimsTest extends TestCase
         }
 
         return $claims;
+    }
+
+    /**
+     * Branch names this repo's workflows trigger on — the repo's own statement of which
+     * branches CI gates, used to keep TRUNK_BRANCHES from going stale. Only `branches:`
+     * lists are read; a workflow written with `branches-ignore:` says nothing this check
+     * can read, so it contributes nothing (documented limitation, not a silent pass: the
+     * assertion above requires the set to be non-empty overall).
+     *
+     * @return list<string>
+     */
+    protected function workflowTriggerBranches(): array
+    {
+        $branches = [];
+
+        foreach ($this->workflowFiles() as $file) {
+            $parsed = Yaml::parseFile($file);
+
+            if (! is_array($parsed)) {
+                continue;
+            }
+
+            // Symfony parses a bare `on:` key to true (YAML 1.1); the real trigger is
+            // under the `true` key, exactly as workflowEvents() handles.
+            $events = $parsed['on'] ?? ($parsed[true] ?? []);
+
+            if (! is_array($events)) {
+                continue;
+            }
+
+            foreach (['push', 'pull_request', 'merge_group'] as $event) {
+                $trigger = $events[$event] ?? [];
+
+                if (! is_array($trigger)) {
+                    continue;
+                }
+
+                foreach ((array) ($trigger['branches'] ?? []) as $branch) {
+                    if (is_string($branch) && trim($branch) !== '') {
+                        $branches[] = trim($branch);
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($branches));
     }
 
     /**
