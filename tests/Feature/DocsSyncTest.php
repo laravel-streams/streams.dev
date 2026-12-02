@@ -467,6 +467,192 @@ class DocsSyncTest extends TestCase
     }
 
     /**
+     * `--dry-run` now reads every package asked for and exits 1 when one of them
+     * would refuse, which is a wider contract than the help text it arrived with
+     * ("Print the copy list without writing") ever promised. The text an operator
+     * reads before running a command is part of what the command promises, so it is
+     * pinned against the behaviour instead of being remembered by whoever changed
+     * the behaviour last.
+     */
+    public function test_the_help_text_for_dry_run_promises_what_the_flag_does(): void
+    {
+        $help = Artisan::all()['docs:sync']->getDefinition()->getOption('dry-run')->getDescription();
+
+        // Read, not merely listed; writes nothing; and the exit status a script
+        // can branch on, which the old sentence was silent about.
+        $this->assertStringContainsString('writing nothing', $help);
+        $this->assertStringContainsString('Exits 1', $help);
+        $this->assertStringNotContainsString('Print the copy list', $help);
+        $this->assertStringNotContainsString("\n", $help);
+    }
+
+    /**
+     * A write that fails halfway is the one refusal this command cannot describe
+     * from its plan, because the page before the failure is already on disk. The
+     * fixture makes the second of core's two pages unwritable, so `introduction.md`
+     * is copied and `policies.md` is not — the shape that used to leave a modified
+     * page in the destination while the last line the operator read denied that any
+     * page had been written.
+     *
+     * What the run owes instead, and all of it asserted below: the page it did copy
+     * is back as the site committed it, the ledger says which page failed in one
+     * quotable line with no path and no raw PHP error string in it, and the exit is
+     * a failure. `Nothing was written.` is permitted here only because the rollback
+     * finished; the porcelain check is the proof that it did.
+     */
+    public function test_a_write_that_fails_halfway_puts_the_tree_back_and_says_so(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        chmod($root.'/site/core/policies.md', 0444);
+
+        $output = $this->sync(['direction' => 'pull'], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 5 not evaluated.',
+            '  core     refused  policies.md could not be written; every file this run touched is back as it was found.',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim($output)), -8));
+
+        // The refusal still tells whoever reads it which page and why, below the
+        // line: the raw error belongs in the report, where its length costs
+        // nothing, and not in the ledger, where it would be quoted.
+        $this->assertStringContainsString(
+            'pull core refuses: policies.md could not be written, and every',
+            $output,
+        );
+        $this->assertStringContainsString('Failed to open stream', $output);
+
+        // Nothing of this run remains: the page it copied is byte-identical to the
+        // committed site page, the page it could not write was never touched, and
+        // no commit was made in either repository.
+        $this->assertSame('', $this->porcelain($root.'/site'), $output);
+        $this->assertSame(self::SITE_POLICY."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * The same rule's other side: a rollback that cannot finish has not earned the
+     * unqualified sentence, however few packages it applied, and the files it could
+     * not put back are named.
+     *
+     * `restore()` is overridden to stand in for a destination that turned against
+     * the run between the write and the rollback — another process holding the
+     * page, the volume going read-only, ownership changing. Nothing in this suite
+     * can produce that state on its own, because it needs the tree to move inside
+     * the gap, so the override produces its outcome and only its outcome: the page
+     * this run modified stays modified, and every other page is left as it was.
+     */
+    public function test_a_page_this_run_could_not_put_back_is_named_and_the_run_denies_nothing(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        chmod($root.'/site/core/policies.md', 0444);
+
+        $command = new class extends SyncDocs
+        {
+            /**
+             * @param  array<string, ?string>  $previous
+             * @return list<string>
+             */
+            protected function restore(string $to, array $previous): array
+            {
+                return [$to.'/introduction.md (still holds what this run wrote)'];
+            }
+        };
+
+        $command->setLaravel($this->app);
+
+        $buffer = new BufferedOutput;
+
+        $exit = $command->run(new ArrayInput(['direction' => 'pull', 'package' => 'core']), $buffer);
+        $written = str_replace($root, '<root>', $buffer->fetch());
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $written);
+
+        // The sentence this run has not earned, in any form, at the end or
+        // anywhere else in what it printed.
+        $this->assertStringNotContainsString('Nothing was written.', $written);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 0 not evaluated.',
+            '  core  refused  policies.md could not be written, and this run could not put 1 of the files it wrote back.',
+            '  Nothing was committed. The refusal above names files this run wrote that it',
+            '  could not put back, so the tree it left is not the tree it found.',
+        ], array_slice(explode("\n", trim($written)), -4));
+
+        // Named in the report as well as counted in the ledger, by path.
+        $this->assertStringContainsString(
+            '  - <root>/site/core/introduction.md (still holds what this run wrote)',
+            $written,
+        );
+
+        // And the tree is in fact the worse for the run: the page is sitting there
+        // modified, which is exactly what the block just said.
+        $this->assertSame('M core/introduction.md', $this->porcelain($root.'/site'), $written);
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * The same rule one statement later, and this one needs no stand-in: `git
+     * commit` is where a run fails after it has written *and staged* its pages. A
+     * pre-commit hook that refuses is the cheapest way to make git honestly say no,
+     * and it used to leave pages staged in the destination with `Nothing was
+     * written.` as the last line the operator read.
+     *
+     * The rollback has two halves and both are asserted: the index goes back —
+     * `git add` ran, and assertClean() established that nothing else was staged —
+     * and the pages go back with it. That the repository ends indistinguishable
+     * from how it started is what earns the sentence at the end of the block.
+     */
+    public function test_a_refused_commit_puts_the_pages_and_the_index_back(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $hook = $root.'/site/.git/hooks/pre-commit';
+
+        file_put_contents($hook, "#!/bin/sh\necho 'this repository is closed for commits' >&2\nexit 1\n");
+        chmod($hook, 0755);
+
+        $output = $this->sync(['direction' => 'pull', '--commit' => true], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 5 not evaluated.',
+            '  core     refused  the commit this run asked for failed; every file this run touched is back as it was found.',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim($output)), -8));
+
+        // The refusal is about the commit, and it still carries what git said.
+        $this->assertStringContainsString(
+            'pull core refuses: the commit this run asked for failed, and every file this run touched',
+            $output,
+        );
+        $this->assertStringContainsString("'commit'", $output);
+        $this->assertStringContainsString('this repository is closed for commits', $output);
+
+        // Nothing of this run survives: no staged content, no modified page, no
+        // commit. That is a stronger claim than the message makes on its own, so
+        // it is checked against the repository rather than asserted in prose.
+        $this->assertSame('', $this->porcelain($root.'/site'), $output);
+        $this->assertSame(self::SITE_POLICY."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
      * The advisory pass may report; only the apply pass may write, and the apply
      * pass plans again. A held plan is a claim about the tree it was read from,
      * and every one of those trees has an upstream a third party can move.
@@ -662,6 +848,19 @@ class DocsSyncTest extends TestCase
         }
 
         return $root;
+    }
+
+    /**
+     * The working tree of a fixture repository, as porcelain. `M core/policies.md`
+     * is the shape a rollback that failed leaves behind, and it is the evidence a
+     * report about what was written has to be checked against.
+     */
+    protected function porcelain(string $directory): string
+    {
+        $process = new Process(['git', 'status', '--porcelain'], $directory);
+        $process->mustRun();
+
+        return trim($process->getOutput());
     }
 
     /**

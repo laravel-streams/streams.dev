@@ -89,7 +89,7 @@ class SyncDocs extends Command
         {direction : push (this site onto the package) or pull (the package onto this site)}
         {package? : core, ui, api, sdk, testing, or client. Required for push. Omit for pull to sync all of them.}
         {--page= : Copy this one page and leave every other file alone}
-        {--dry-run : Print the copy list without writing}
+        {--dry-run : Read every package asked for and print what this run would do, writing nothing. Exits 1 if any of them would refuse}
         {--commit : Commit the markdown in the destination repository}
         {--push : Push that commit. Requires --commit.}
         {--force : Copy a page even when its descriptive frontmatter is incomplete. Affects nothing else}
@@ -261,6 +261,18 @@ class SyncDocs extends Command
     /**
      * The ledger for a run that stopped in pass one. Whoever would have refused
      * is named; nobody else is claimed for.
+     *
+     * The packages pass one read and found nothing to report on are printed as
+     * `not evaluated`, and that is a decision rather than an oversight. The word
+     * evaluates in this ledger means *evaluated for application*, and after an
+     * advisory stop no package was evaluated for application — including the ones
+     * that were read. Say `read, nothing to report` instead and the block would be
+     * claiming that pass one checks what apply() checks, which it does not:
+     * cleanliness and freshness are claims about the moment of writing, and pass
+     * one never certifies a package clean, it only declines to name it. So the
+     * understatement is the true one, and it is pinned at the fixture where five
+     * real checkouts are read clean and still print `not evaluated`
+     * (DocsSyncTest::test_a_dry_run_that_would_refuse_reports_the_refusal_and_writes_nothing).
      *
      * @param  list<string>  $names
      * @param  array<string, DocsSyncRefusal>  $refusals
@@ -577,12 +589,45 @@ class SyncDocs extends Command
             $previous[$id] = is_file($target) ? (string) file_get_contents($target) : null;
         }
 
-        foreach ($plan['copy'] as $id) {
-            $markdown = $this->outbound($direction, $package, $from.'/'.$id.'.md', $to.'/'.$id.'.md');
+        // A failed write is the one refusal this command cannot describe from the
+        // plan, because the pages before it in the loop are already on disk. So it
+        // is handled the way lint() handles a failed check: put the tree back
+        // first, then report the state of the tree. `Nothing was written.` is a
+        // claim about the destination, not about the intention, and only a run that
+        // finished the rollback has earned it. There is no `=== false` test here
+        // because Laravel turns the warning into an ErrorException before a return
+        // value exists, which is the same reason restore() reads each file back
+        // rather than trusting one.
+        $writing = null;
 
-            if (file_put_contents($to.'/'.$id.'.md', $markdown) === false) {
-                throw new RuntimeException("Could not write {$to}/{$id}.md.");
+        try {
+            foreach ($plan['copy'] as $id) {
+                $writing = $id;
+
+                $markdown = $this->outbound($direction, $package, $from.'/'.$id.'.md', $to.'/'.$id.'.md');
+
+                file_put_contents($to.'/'.$id.'.md', $markdown);
             }
+        } catch (Throwable $failure) {
+            $residue = $this->restore($to, $previous);
+
+            if ($failure instanceof DocsSyncRefusal && $residue === []) {
+                // The package's own refusal, and nothing to add to it: every page
+                // this call had written is back as this run found it.
+                throw $failure;
+            }
+
+            $page = ($writing ?? 'a page').'.md';
+
+            throw $this->refusedAfterWriting(
+                $direction,
+                $package,
+                $failure instanceof DocsSyncRefusal
+                    ? rtrim($failure->reason, '. ').' ('.$page.' was already written)'
+                    : $page.' could not be written',
+                $failure,
+                $residue,
+            );
         }
 
         // Runs against what is now on disk, and before any commit: a docs check
@@ -590,13 +635,96 @@ class SyncDocs extends Command
         // half-synced package left dirty for whoever runs the command next.
         $this->lint($direction, $package, $to, $previous);
 
-        $sha = $this->option('commit')
-            ? $this->commit($direction, $checkout, $package)
-            : null;
+        $sha = null;
+
+        if ($this->option('commit')) {
+            // A commit can fail after the pages are written and staged: a hook that
+            // refuses, an identity that is not configured, a repository in the
+            // middle of something else. Those pages are this run's work sitting in
+            // somebody else's tree, which is the state this command may not describe
+            // as "nothing was written", so they go back before the refusal is
+            // raised. What `git add` staged goes back with them: assertClean()
+            // established the destination was clean when this package started, so
+            // anything staged in it belongs to this run.
+            $top = PackageDocs::gitTop($to);
+            $head = PackageDocs::shortCommit($top);
+
+            try {
+                $sha = $this->commit($direction, $checkout, $package);
+            } catch (Throwable $failure) {
+                if (PackageDocs::shortCommit($top) !== $head) {
+                    // HEAD moved, so what failed was the push. The pages are
+                    // committed history now: putting the files back would leave a
+                    // tree disagreeing with a commit this run did make, and this
+                    // ledger has no word that says "committed, not pushed". That
+                    // account is owed by a follow-up filed from t_40c3a64d instead
+                    // of being guessed at here, so this failure leaves as it came.
+                    throw $failure;
+                }
+
+                $unstaged = new Process(
+                    ['git', 'reset', '--quiet', '--', PackageDocs::relative($top, $to)],
+                    $top,
+                );
+                $unstaged->run();
+
+                $residue = $this->restore($to, $previous);
+
+                if (! $unstaged->isSuccessful()) {
+                    $residue[] = $top.' (this run staged pages it could not unstage: '
+                        .trim($unstaged->getErrorOutput()).')';
+                }
+
+                throw $this->refusedAfterWriting(
+                    $direction,
+                    $package,
+                    'the commit this run asked for failed',
+                    $failure,
+                    $residue,
+                );
+            }
+        }
 
         return $pages === 0
             ? $this->unchanged()
             : $this->applied($sha, $pages);
+    }
+
+    /**
+     * Refuse for a failure that arrived after this run had already written a page,
+     * with the message carrying the state of the tree rather than the intention.
+     *
+     * `$what` is the one-line complaint (`policies.md could not be written`), and
+     * the residue counted here is the one the run's closing sentence is read out
+     * of: past this point nothing may conclude that the destination is as this run
+     * found it without the rollback having proved it.
+     *
+     * @param  list<string>  $residue
+     */
+    protected function refusedAfterWriting(string $direction, string $package, string $what, Throwable $failure, array $residue): DocsSyncRefusal
+    {
+        return DocsSyncRefusal::raised(
+            $package,
+            $residue === []
+                ? $what.'; every file this run touched is back as it was found.'
+                : $what.', and this run could not put '.count($residue).' of the files it wrote back.',
+            array_merge(
+                $residue === []
+                    ? [
+                        "{$direction} {$package} refuses: {$what}, and every file this run touched",
+                        '  is back as it was found. Nothing was committed. What the command said:',
+                    ]
+                    : array_merge([
+                        "{$direction} {$package} refuses: {$what}, and this run could not put every",
+                        '  file back. Nothing was committed for '.$package.', but these pages still',
+                        '  hold what this run wrote:',
+                    ], array_map(fn (string $path) => '  - '.$path, $residue), [
+                        '  Discard or fix them, then sync again. What the command said:',
+                    ]),
+                [$failure->getMessage()],
+            ),
+            count($residue),
+        );
     }
 
     /**
@@ -918,8 +1046,8 @@ class SyncDocs extends Command
     }
 
     /**
-     * Put back exactly the files this run touched, including the pages it created,
-     * and report the ones that did not go back.
+     * Put back the files this run changed, including the pages it created, and
+     * report the ones that did not go back.
      *
      * The rollback is the only place this command acts after a write, so it is the
      * one refusal whose reassurance has to be earned rather than assumed: a page
@@ -928,6 +1056,13 @@ class SyncDocs extends Command
      * syncPackage() returns. A failed write here also never reaches the `=== false`
      * check — Laravel turns the warning into an ErrorException first — so each path
      * is caught and verified by reading the file back instead.
+     *
+     * A page already holding what it held before this run is not residue, and it
+     * has to be checked rather than assumed: when a write fails on the page it
+     * could not open, the pages before it were written and the page itself was
+     * not. Counting that page would blame this run for a file it never touched,
+     * and the count it feeds is the one that decides whether the run may say
+     * `Nothing was written.`
      *
      * @param  array<string, ?string>  $previous
      * @return list<string> pages still holding what this run wrote
@@ -945,6 +1080,10 @@ class SyncDocs extends Command
                         $residue[] = $path.' (created by this run, still there)';
                     }
 
+                    continue;
+                }
+
+                if (is_file($path) && (string) @file_get_contents($path) === $contents) {
                     continue;
                 }
 
