@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Support\DocsGovernance;
 use App\Support\DocsSyncRefusal;
+use App\Support\DocsSyncRunFailure;
 use App\Support\PackageDocs;
 use Illuminate\Console\Command;
 use RuntimeException;
@@ -64,6 +65,12 @@ use Throwable;
  * `not evaluated`, which is the one disposition that claims nothing about the
  * package printed against it. Only a run that wrote nothing at all may say so
  * without naming the states that sentence covers.
+ *
+ * An event can also belong to the run rather than to any package — a commit that
+ * landed, and a push of it that failed. The package keeps the disposition that is
+ * true of it and the failure gets a line of its own, because a run can have
+ * applied everything it was asked to and still have failed. That is what
+ * `DocsSyncRunFailure` carries, and it is deliberately not a refusal.
  */
 class SyncDocs extends Command
 {
@@ -160,7 +167,9 @@ class SyncDocs extends Command
             }
         }
 
-        return $this->finish($this->applyPass($direction, $names));
+        $run = $this->applyPass($direction, $names);
+
+        return $this->finish($run['packages'], $run['failure']);
     }
 
     /**
@@ -227,12 +236,20 @@ class SyncDocs extends Command
      * for, and stop at the first one that refuses. The packages after it are
      * reported as not evaluated, which is the only thing that is true about them.
      *
+     * A package that applied and committed, and then failed the push of that
+     * commit, is the one event in this loop that is not a refusal. It cannot be
+     * filed as one: the pages are committed history in the destination, so the
+     * ledger line is the true one and the failure travels separately as the run's
+     * own, in `failure`. Folding it into a refusal is what printed `0 packages
+     * applied` and `Nothing was written.` over a commit sitting in `git log`.
+     *
      * @param  list<string>  $names
-     * @return array<string, array{state: string, reason: ?string, sha: ?string, pages: int, residue: int}>
+     * @return array{packages: array<string, array{state: string, reason: ?string, sha: ?string, pages: int, residue: int}>, failure: ?string}
      */
     protected function applyPass(string $direction, array $names): array
     {
         $dispositions = [];
+        $failure = null;
         $stopped = false;
 
         foreach ($names as $name) {
@@ -244,6 +261,14 @@ class SyncDocs extends Command
 
             try {
                 $dispositions[$name] = $this->syncPackage($direction, $name);
+            } catch (DocsSyncRunFailure $run) {
+                $this->error($run->getMessage());
+
+                $dispositions[$name] = $this->applied($run->sha, $run->pages);
+
+                $failure = $run->reason;
+
+                $stopped = true;
             } catch (Throwable $exception) {
                 $refusal = DocsSyncRefusal::wrapped($name, $exception);
 
@@ -255,7 +280,7 @@ class SyncDocs extends Command
             }
         }
 
-        return $dispositions;
+        return ['packages' => $dispositions, 'failure' => $failure];
     }
 
     /**
@@ -333,9 +358,17 @@ class SyncDocs extends Command
     }
 
     /**
-     * A run that carried every package to applied or unchanged succeeded.
-     * Anything else prints the block and fails, so an exit status of 1 and the
-     * account of what did not happen always arrive together.
+     * A run that carried every package to applied or unchanged, and hit nothing
+     * above them, succeeded. Anything else prints the block and fails, so an exit
+     * status of 1 and the account of what did not happen always arrive together.
+     *
+     * `failure` is the one reason that is not visible in the dispositions: a
+     * package can be fully accounted for — applied, and committed — and the run
+     * still be the one that failed, because what failed was the push after the
+     * commit. It arrives as the printed line rather than as a disposition, and it
+     * fails the run on its own. That is what keeps an exit status of 1 from ever
+     * passing silently: it is either a package named in the block below it, or
+     * this, whose words were printed where they happened.
      *
      * The boundary is the requested scope: the argument guards above handle()
      * returns from fail before any package has been asked for, so they have no
@@ -344,7 +377,7 @@ class SyncDocs extends Command
      *
      * @param  array<string, array{state: string, reason: ?string, sha: ?string, pages: int, residue: int}>  $dispositions
      */
-    protected function finish(array $dispositions): int
+    protected function finish(array $dispositions, ?string $failure = null): int
     {
         foreach ($dispositions as $disposition) {
             if ($disposition['state'] === self::REFUSED || $disposition['state'] === self::NOT_EVALUATED) {
@@ -352,13 +385,15 @@ class SyncDocs extends Command
             }
         }
 
-        return self::SUCCESS;
+        return $failure === null ? self::SUCCESS : $this->stopped($dispositions);
     }
 
     /**
      * Print the run's account and leave. This is the last thing the command
      * writes, because it is the only sentence in a failed run that is about the
-     * run rather than about the one package that refused.
+     * run rather than about the one package that refused. A failure the run itself
+     * suffered — the push that did not land — is printed where it happened, before
+     * this, so the account of every package still ends the run.
      *
      * @param  array<string, array{state: string, reason: ?string, sha: ?string, pages: int, residue: int}>  $dispositions
      */
@@ -652,14 +687,27 @@ class SyncDocs extends Command
             try {
                 $sha = $this->commit($direction, $checkout, $package);
             } catch (Throwable $failure) {
-                if (PackageDocs::shortCommit($top) !== $head) {
-                    // HEAD moved, so what failed was the push. The pages are
-                    // committed history now: putting the files back would leave a
-                    // tree disagreeing with a commit this run did make, and this
-                    // ledger has no word that says "committed, not pushed". That
-                    // account is owed by t_4db9826d instead of being guessed at
-                    // here, so this failure leaves as it came.
-                    throw $failure;
+                $landed = PackageDocs::shortCommit($top);
+
+                if ($landed !== $head) {
+                    // HEAD moved, so the commit this run asked for is history in
+                    // the destination and what failed is the push of it. Neither of
+                    // the two paths that were open here is sayable: putting the
+                    // files back would leave a tree disagreeing with a commit this
+                    // run did make, and a plain refusal would print `0 packages
+                    // applied` and `Nothing was written.` above that commit. So the
+                    // package is accounted for as what it was — applied, committed —
+                    // and the failure the run suffered is carried out separately, to
+                    // be stopped on and reported at the end. The richer word
+                    // `committed, not pushed` is still t_4db9826d's to mint.
+                    throw DocsSyncRunFailure::committedNotPushed(
+                        $direction,
+                        $package,
+                        $landed,
+                        $pages,
+                        $top,
+                        $failure,
+                    );
                 }
 
                 $unstaged = new Process(

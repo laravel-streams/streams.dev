@@ -653,6 +653,161 @@ class DocsSyncTest extends TestCase
     }
 
     /**
+     * The same rule one statement later still, and this time the failure is above
+     * the package: `git push` fails after `git commit` succeeded, so the commit is
+     * already in the destination's history. That package was applied — `refused`
+     * is the wrong word for it, and a run that reports `0 packages applied` while
+     * one of its commits is in `git log` is the same false sentence this file has
+     * been closing against, arriving through a different door.
+     *
+     * No contrivance is needed to fail a push. The fixture's site repository has
+     * no `origin` remote — which is also how the safety hold keeps this suite away
+     * from a real one — so `git push` fails 128 on a commit that landed.
+     *
+     * What a push failure may not do is become a package refusal, and what it may
+     * not buy is an exit status of success: a run whose every package applied can
+     * still have failed, and the reason is its own line rather than a word borrowed
+     * from the disposition vocabulary.
+     */
+    public function test_a_push_that_fails_after_the_commit_landed_reports_the_commit_and_fails_the_run(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $output = $this->sync(['direction' => 'pull', '--commit' => true, '--push' => true], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $sha = $this->shortHead($root.'/site');
+        $printed = explode("\n", trim(str_replace($sha, '<sha>', $output)));
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 0 refused, 5 not evaluated.',
+            '  core     applied  committed <sha>  (2 pages)',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice($printed, -10), $output);
+
+        // The unqualified sentence is not in a run that wrote and committed pages.
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // The run's own failure is its own line: printed above the block, so the
+        // block is still the last thing written, and naming both the commit that
+        // landed and what git said about the push.
+        $failure = array_search('pull core committed <sha> and the push of it failed.', $printed, true);
+        $block = array_search(
+            'docs:sync stopped. 1 package applied, 0 refused, 5 not evaluated.',
+            $printed,
+            true,
+        );
+
+        $this->assertIsInt($failure, $output);
+        $this->assertIsInt($block);
+        $this->assertLessThan($block, $failure);
+        // The path git reported is the realpath, which carries the `/private`
+        // prefix the fixture's own path does not, so the assertion runs from the
+        // placeholder outward rather than from the start of the path.
+        $this->assertStringContainsString('<root>/site and this run does not undo a commit it made.', $output);
+        $this->assertStringContainsString("The command \"'git' 'push'\" failed", $output);
+
+        // The commit the ledger claims is in the history it names, is this run's
+        // own, and left no uncommitted work behind it.
+        $this->assertSame(
+            "Sync core docs from the package repository.\nsync fixture",
+            $this->gitLog($root.'/site'),
+        );
+        $this->assertSame('', $this->porcelain($root.'/site'), $output);
+        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
+    }
+
+    /**
+     * The same failure with one package in scope, where no `not evaluated` line is
+     * left behind to carry the exit status: every disposition this run recorded is
+     * `applied`, and the run still failed. Exit status may not be read out of the
+     * dispositions alone once there is a failure above them, or a single-package
+     * `--push` that never reached its remote would exit 0.
+     */
+    public function test_a_run_whose_only_package_applied_still_fails_when_its_push_failed(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $output = $this->sync([
+            'direction' => 'pull',
+            'package' => 'core',
+            '--commit' => true,
+            '--push' => true,
+        ], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $sha = $this->shortHead($root.'/site');
+        $printed = trim(str_replace($sha, '<sha>', $output));
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 0 refused, 0 not evaluated.',
+            '  core  applied  committed <sha>  (2 pages)',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice(explode("\n", $printed), -5), $output);
+
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+        $this->assertStringContainsString('pull core committed <sha> and the push of it failed.', $printed);
+        $this->assertSame(
+            "Sync core docs from the package repository.\nsync fixture",
+            $this->gitLog($root.'/site'),
+        );
+    }
+
+    /**
+     * The same failure on the other side of the split, where the destination is a
+     * package repository instead of this site's pages — the direction the commit
+     * message, the pushed branch, and the operator's cleanup all belong to. The
+     * run's own line names the direction it was running in, and the ledger names
+     * the commit in that repository, which is why a push failure cannot be
+     * described once for both directions from the site's point of view.
+     */
+    public function test_a_failed_push_of_a_push_run_reports_the_commit_in_the_package_repository(): void
+    {
+        $root = $this->fixture('2.0');
+
+        $output = $this->sync([
+            'direction' => 'push',
+            'package' => 'core',
+            '--commit' => true,
+            '--push' => true,
+        ], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $sha = $this->shortHead($root.'/repo');
+        $printed = trim(str_replace($sha, '<sha>', $output));
+
+        $this->assertStringContainsString('push core committed <sha> and the push of it failed.', $printed);
+        $this->assertStringContainsString('<root>/repo and this run does not undo a commit it made.', $printed);
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 0 refused, 0 not evaluated.',
+            '  core  applied  committed <sha>  (4 pages)',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice(explode("\n", $printed), -5), $output);
+
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // The commit is in the package repository, which is the repository the
+        // operator now has to push by hand.
+        $this->assertSame("Sync core docs from streams.dev.\nsync fixture", $this->gitLog($root.'/repo'));
+        $this->assertSame('', $this->porcelain($root.'/repo'), $output);
+    }
+
+    /**
      * The advisory pass may report; only the apply pass may write, and the apply
      * pass plans again. A held plan is a claim about the tree it was read from,
      * and every one of those trees has an upstream a third party can move.
