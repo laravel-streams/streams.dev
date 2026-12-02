@@ -410,6 +410,63 @@ class DocsSyncTest extends TestCase
     }
 
     /**
+     * `--dry-run` is the advisory pass and nothing else, so a dry run that would
+     * refuse has to report itself the way the real run would, and must still have
+     * written nothing. The defect this pins is the reassuring dry run: a run that
+     * prints a refusal and exits 0, or prints it without the run-level account,
+     * leaves an operator reading a false statement about what happened.
+     */
+    public function test_a_dry_run_that_would_refuse_reports_the_refusal_and_writes_nothing(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        // A page the package wrote that this site has never had, carrying all
+        // seven descriptive keys so the refusal is the governance one rather than
+        // the frontmatter gate.
+        file_put_contents($root.'/repo/docs/newcomer.md', <<<'MD'
+            ---
+            title: Newcomer
+            nav_title: Newcomer
+            description: A page this site has never had.
+            section: getting-started
+            package: core
+            order: 9
+            tags:
+                - core
+            ---
+
+            Package prose for a page with no site counterpart.
+            MD);
+        $this->commit($root.'/repo');
+
+        $output = $this->sync(['direction' => 'pull', '--dry-run' => true], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit);
+        $this->assertStringContainsString('newcomer.md', $output);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 5 not evaluated.',
+            '  core     refused  <reason>',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim(str_replace(
+            'newcomer.md has no page here to restore governance from.',
+            '<reason>',
+            $output,
+        ))), -8));
+
+        // Applied nothing, in every sense the block can mean it: no page copied,
+        // no history written, in either repository.
+        $this->assertFileDoesNotExist($root.'/site/core/newcomer.md');
+        $this->assertSame(self::SITE_POLICY."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
      * The advisory pass may report; only the apply pass may write, and the apply
      * pass plans again. A held plan is a claim about the tree it was read from,
      * and every one of those trees has an upstream a third party can move.
