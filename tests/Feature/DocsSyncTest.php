@@ -6,6 +6,7 @@ use App\Console\Commands\SyncDocs;
 use App\Support\DocsGovernance;
 use App\Support\PackageDocs;
 use Illuminate\Support\Facades\Artisan;
+use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
@@ -268,72 +269,765 @@ class DocsSyncTest extends TestCase
 
     /**
      * The documented default invocation — `docs:sync pull`, no package argument
-     * — walks every package and applies each one completely before the next is
-     * planned. A later refusal cannot promise that the run wrote nothing, and on
-     * `--commit` it cannot promise that it committed nothing: the earlier package
-     * is already in the site repository's history. So the claim is bounded to the
-     * package that refused and the applied ones are named. Making the whole run
-     * transactional is a different design (t_b2aa3f1c); these two cases assert
-     * that the message matches the repository.
+     * — reads every package before it writes any of them. That ordering is what
+     * these cases pin down, because the two halves of it fail differently.
+     *
+     * A run that refuses in the advisory pass writes nothing at all, including
+     * for the packages that would have been fine: the point of reading first is
+     * that a refusal at `ui` used to print zero lines about `api`, `sdk`,
+     * `testing` and `client`, so half the documented scope went unexamined and
+     * the operator found one offender per run.
+     *
+     * A run that refuses in the apply pass has already applied a package, and on
+     * `--commit` already committed it. It cannot promise that the run wrote
+     * nothing, and it cannot promise that it committed nothing either. What it
+     * owes instead is the block: one truthful line per package, printed last.
+     * Making the whole run transactional is a different design (t_b2aa3f1c §4)
+     * and is not what these cases assert; they assert the message matches the
+     * repository.
      *
      * They read a real output buffer rather than expectsOutputToContain, because
      * Laravel's output mock lets one expectation satisfy one write, and a refusal
      * is a single multi-line write.
      */
-    public function test_a_refusal_after_another_package_was_synced_names_what_the_run_applied(): void
+    public function test_the_advisory_pass_names_every_offending_package_before_it_writes_any(): void
     {
         $root = $this->fixture('2.0', withUi: true);
         $this->removeFromPackage($root, 'helpers');
+        $policy = file_get_contents($root.'/site/core/policies.md');
         $ui = file_get_contents($root.'/site/ui/index.md');
+
+        // Two packages, two different refusals, one run. core has a page carrying
+        // a key only this site may set; ui has a page this site has never had.
+        file_put_contents(
+            $root.'/repo/docs/narrow.md',
+            "---\ntitle: Narrow\ntracking_task: 999\n---\n\nPackage narrow prose.\n"
+        );
+        $this->commit($root.'/repo');
 
         $output = $this->sync(['direction' => 'pull'], $root, $exit);
 
         $this->assertSame(SyncDocs::FAILURE, $exit);
 
-        // The two lines an operator reads last, byte for byte: the claim bounded
-        // to the refusing package, then the accounting for the rest of the run.
+        // The last thing the run writes is the account of all six, byte for byte,
+        // in the order they were asked for. The four with no checkout are named
+        // here as plainly as the two with content problems: that is the gap the
+        // advisory pass exists to close.
         $this->assertSame([
-            '  then sync again. Nothing was written for ui.',
-            '  Applied earlier in this run: core (written). Those changes stand.',
-        ], array_slice(explode("\n", trim($output)), -2));
+            'docs:sync stopped. 0 packages applied, 6 refused, 0 not evaluated.',
+            '  core     refused  narrow.md carries tracking_task and the page here has no value to restore it from.',
+            '  ui       refused  orphan.md has no page here to restore governance from.',
+            '  api      refused  No api checkout is on 1.0. Looked in <root>/absent/api.',
+            '  sdk      refused  No sdk checkout is on 1.0. Looked in <root>/absent/sdk.',
+            '  testing  refused  No testing checkout is on 1.0. Looked in <root>/absent/testing.',
+            '  client   refused  No client checkout is on master. Looked in <root>/absent/client.',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim($output)), -8));
 
-        // The unqualified sentence, period included, is the claim that was false.
-        $this->assertStringNotContainsString('Nothing was written.', $output);
+        // Both reports reached the operator, not only the first one.
+        $this->assertStringContainsString('Set tracking_task on the site page yourself.', $output);
+        $this->assertStringContainsString('docs:sync will not invent a status', $output);
 
-        // core really was applied, which is what the run reports rather than denies.
-        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
-
-        // ui really was not: no page created, no page touched.
-        $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
+        // Nothing was written, so the unqualified sentence above is true — and it
+        // is true of the tree as well as of the block.
+        $this->assertSame($policy, file_get_contents($root.'/site/core/policies.md'));
         $this->assertSame($ui, file_get_contents($root.'/site/ui/index.md'));
-
-        // `core (written)` and not `committed`: the site repo has only its fixture commit.
+        $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
         $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
     }
 
-    public function test_a_refusal_after_a_committed_package_names_the_commit_that_stands(): void
+    public function test_a_package_refused_in_the_apply_pass_is_reported_alongside_the_one_already_committed(): void
     {
-        $root = $this->fixture('2.0', withUi: true);
-        $this->removeFromPackage($root, 'helpers');
+        $root = $this->fixtureWithAllSixCheckouts(true);
 
         $output = $this->sync(['direction' => 'pull', '--commit' => true], $root, $exit);
 
         $this->assertSame(SyncDocs::FAILURE, $exit);
+
+        $sha = $this->shortHead($root.'/site');
+
+        // The commit the block names is the commit that exists.
+        $this->assertStringContainsString('core     applied  committed '.$sha, $output);
+
         $this->assertSame([
-            '  then sync again. Nothing was written for ui.',
-            '  Applied earlier in this run: core (written and committed). Those changes stand.',
-        ], array_slice(explode("\n", trim($output)), -2));
+            'docs:sync stopped. 1 package applied, 1 refused, 4 not evaluated.',
+            '  core     applied  committed <sha>  (2 pages)',
+            '  ui       refused  <root>/site/ui has uncommitted changes. Commit or stash them before syncing.',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice(explode("\n", trim(str_replace('committed '.$sha, 'committed <sha>', $output))), -10));
+
+        // The unqualified sentence is not in a run that wrote and committed pages.
         $this->assertStringNotContainsString('Nothing was written.', $output);
 
-        // The site repository carries that commit while the command exits failure.
-        // Naming it, instead of denying it, is what makes the refusal actionable.
+        // The commit the block claims is in the site repository's history, and the
+        // package that refused contributed nothing to it.
         $this->assertSame(
             "Sync core docs from the package repository.\nsync fixture",
             $this->gitLog($root.'/site')
         );
-
+        $this->assertStringNotContainsString('Sync ui docs', $this->gitLog($root.'/ui'));
+        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
         $this->assertFileDoesNotExist($root.'/site/ui/orphan.md');
-        $this->assertSame('sync fixture', $this->gitLog($root.'/ui'));
+    }
+
+    /**
+     * Without `--commit` the same run still applied core, and the block may not
+     * imply a commit it did not make: the disposition says `written, not
+     * committed` and prints no hash where one would have gone.
+     */
+    public function test_a_package_applied_without_a_commit_disclaims_the_commit_it_did_not_make(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(true);
+
+        $output = $this->sync(['direction' => 'pull'], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit);
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 1 refused, 4 not evaluated.',
+            '  core     applied  written, not committed  (2 pages)',
+            '  ui       refused  <root>/site/ui has uncommitted changes. Commit or stash them before syncing.',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  applied pages are written in their destination repository as the lines above',
+            '  record them, and this run will not undo them. Nothing was written for the',
+            '  packages listed as refused or not evaluated.',
+        ], array_slice(explode("\n", trim($output)), -10));
+
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // Written, and not committed: the file changed, the history did not.
+        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * `--dry-run` is the advisory pass and nothing else, so a dry run that would
+     * refuse has to report itself the way the real run would, and must still have
+     * written nothing. The defect this pins is the reassuring dry run: a run that
+     * prints a refusal and exits 0, or prints it without the run-level account,
+     * leaves an operator reading a false statement about what happened.
+     */
+    public function test_a_dry_run_that_would_refuse_reports_the_refusal_and_writes_nothing(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        // A page the package wrote that this site has never had, carrying all
+        // seven descriptive keys so the refusal is the governance one rather than
+        // the frontmatter gate.
+        file_put_contents($root.'/repo/docs/newcomer.md', <<<'MD'
+            ---
+            title: Newcomer
+            nav_title: Newcomer
+            description: A page this site has never had.
+            section: getting-started
+            package: core
+            order: 9
+            tags:
+                - core
+            ---
+
+            Package prose for a page with no site counterpart.
+            MD);
+        $this->commit($root.'/repo');
+
+        $output = $this->sync(['direction' => 'pull', '--dry-run' => true], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit);
+        $this->assertStringContainsString('newcomer.md', $output);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 5 not evaluated.',
+            '  core     refused  <reason>',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim(str_replace(
+            'newcomer.md has no page here to restore governance from.',
+            '<reason>',
+            $output,
+        ))), -8));
+
+        // Applied nothing, in every sense the block can mean it: no page copied,
+        // no history written, in either repository.
+        $this->assertFileDoesNotExist($root.'/site/core/newcomer.md');
+        $this->assertSame(self::SITE_POLICY."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * `--dry-run` now reads every package asked for and exits 1 when one of them
+     * would refuse, which is a wider contract than the help text it arrived with
+     * ("Print the copy list without writing") ever promised. The text an operator
+     * reads before running a command is part of what the command promises, so it is
+     * pinned against the behaviour instead of being remembered by whoever changed
+     * the behaviour last.
+     */
+    public function test_the_help_text_for_dry_run_promises_what_the_flag_does(): void
+    {
+        $help = Artisan::all()['docs:sync']->getDefinition()->getOption('dry-run')->getDescription();
+
+        // Read, not merely listed; writes nothing; and the exit status a script
+        // can branch on, which the old sentence was silent about.
+        $this->assertStringContainsString('writing nothing', $help);
+        $this->assertStringContainsString('Exits 1', $help);
+        $this->assertStringNotContainsString('Print the copy list', $help);
+        $this->assertStringNotContainsString("\n", $help);
+    }
+
+    /**
+     * A write that fails halfway is the one refusal this command cannot describe
+     * from its plan, because the page before the failure is already on disk. The
+     * fixture makes the second of core's two pages unwritable, so `introduction.md`
+     * is copied and `policies.md` is not — the shape that used to leave a modified
+     * page in the destination while the last line the operator read denied that any
+     * page had been written.
+     *
+     * What the run owes instead, and all of it asserted below: the page it did copy
+     * is back as the site committed it, the ledger says which page failed in one
+     * quotable line with no path and no raw PHP error string in it, and the exit is
+     * a failure. `Nothing was written.` is permitted here only because the rollback
+     * finished; the porcelain check is the proof that it did.
+     */
+    public function test_a_write_that_fails_halfway_puts_the_tree_back_and_says_so(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        chmod($root.'/site/core/policies.md', 0444);
+
+        $output = $this->sync(['direction' => 'pull'], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 5 not evaluated.',
+            '  core     refused  policies.md could not be written; every file this run touched is back as it was found.',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim($output)), -8));
+
+        // The refusal still tells whoever reads it which page and why, below the
+        // line: the raw error belongs in the report, where its length costs
+        // nothing, and not in the ledger, where it would be quoted.
+        $this->assertStringContainsString(
+            'pull core refuses: policies.md could not be written, and every',
+            $output,
+        );
+        $this->assertStringContainsString('Failed to open stream', $output);
+
+        // Nothing of this run remains: the page it copied is byte-identical to the
+        // committed site page, the page it could not write was never touched, and
+        // no commit was made in either repository.
+        $this->assertSame('', $this->porcelain($root.'/site'), $output);
+        $this->assertSame(self::SITE_POLICY."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * The same rule's other side: a rollback that cannot finish has not earned the
+     * unqualified sentence, however few packages it applied, and the files it could
+     * not put back are named.
+     *
+     * `restore()` is overridden to stand in for a destination that turned against
+     * the run between the write and the rollback — another process holding the
+     * page, the volume going read-only, ownership changing. Nothing in this suite
+     * can produce that state on its own, because it needs the tree to move inside
+     * the gap, so the override produces its outcome and only its outcome: the page
+     * this run modified stays modified, and every other page is left as it was.
+     */
+    public function test_a_page_this_run_could_not_put_back_is_named_and_the_run_denies_nothing(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        chmod($root.'/site/core/policies.md', 0444);
+
+        $command = new class extends SyncDocs
+        {
+            /**
+             * @param  array<string, ?string>  $previous
+             * @return list<string>
+             */
+            protected function restore(string $to, array $previous): array
+            {
+                return [$to.'/introduction.md (still holds what this run wrote)'];
+            }
+        };
+
+        $command->setLaravel($this->app);
+
+        $buffer = new BufferedOutput;
+
+        $exit = $command->run(new ArrayInput(['direction' => 'pull', 'package' => 'core']), $buffer);
+        $written = str_replace($root, '<root>', $buffer->fetch());
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $written);
+
+        // The sentence this run has not earned, in any form, at the end or
+        // anywhere else in what it printed.
+        $this->assertStringNotContainsString('Nothing was written.', $written);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 0 not evaluated.',
+            '  core  refused  policies.md could not be written, and this run could not put 1 of the files it wrote back.',
+            '  Nothing was committed. The refusal above names files this run wrote that it',
+            '  could not put back, so the tree it left is not the tree it found.',
+        ], array_slice(explode("\n", trim($written)), -4));
+
+        // Named in the report as well as counted in the ledger, by path.
+        $this->assertStringContainsString(
+            '  - <root>/site/core/introduction.md (still holds what this run wrote)',
+            $written,
+        );
+
+        // And the tree is in fact the worse for the run: the page is sitting there
+        // modified, which is exactly what the block just said.
+        $this->assertSame('M core/introduction.md', $this->porcelain($root.'/site'), $written);
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * The same rule one statement later, and this one needs no stand-in: `git
+     * commit` is where a run fails after it has written *and staged* its pages. A
+     * pre-commit hook that refuses is the cheapest way to make git honestly say no,
+     * and it used to leave pages staged in the destination with `Nothing was
+     * written.` as the last line the operator read.
+     *
+     * The rollback has two halves and both are asserted: the index goes back —
+     * `git add` ran, and assertClean() established that nothing else was staged —
+     * and the pages go back with it. That the repository ends indistinguishable
+     * from how it started is what earns the sentence at the end of the block.
+     */
+    public function test_a_refused_commit_puts_the_pages_and_the_index_back(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $hook = $root.'/site/.git/hooks/pre-commit';
+
+        file_put_contents($hook, "#!/bin/sh\necho 'this repository is closed for commits' >&2\nexit 1\n");
+        chmod($hook, 0755);
+
+        $output = $this->sync(['direction' => 'pull', '--commit' => true], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $this->assertSame([
+            'docs:sync stopped. 0 packages applied, 1 refused, 5 not evaluated.',
+            '  core     refused  the commit this run asked for failed; every file this run touched is back as it was found.',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  Nothing was written.',
+        ], array_slice(explode("\n", trim($output)), -8));
+
+        // The refusal is about the commit, and it still carries what git said.
+        $this->assertStringContainsString(
+            'pull core refuses: the commit this run asked for failed, and every file this run touched',
+            $output,
+        );
+        $this->assertStringContainsString("'commit'", $output);
+        $this->assertStringContainsString('this repository is closed for commits', $output);
+
+        // Nothing of this run survives: no staged content, no modified page, no
+        // commit. That is a stronger claim than the message makes on its own, so
+        // it is checked against the repository rather than asserted in prose.
+        $this->assertSame('', $this->porcelain($root.'/site'), $output);
+        $this->assertSame(self::SITE_POLICY."\n", file_get_contents($root.'/site/core/policies.md'));
+        $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+    }
+
+    /**
+     * The same rule one statement later still, and this time the failure is above
+     * the package: `git push` fails after `git commit` succeeded, so the commit is
+     * already in the destination's history. That package was applied — `refused`
+     * is the wrong word for it, and a run that reports `0 packages applied` while
+     * one of its commits is in `git log` is the same false sentence this file has
+     * been closing against, arriving through a different door.
+     *
+     * No contrivance is needed to fail a push. The fixture's site repository has
+     * no `origin` remote — which is also how the safety hold keeps this suite away
+     * from a real one — so `git push` fails 128 on a commit that landed.
+     *
+     * What a push failure may not do is become a package refusal, and what it may
+     * not buy is an exit status of success: a run whose every package applied can
+     * still have failed, and the reason is its own line rather than a word borrowed
+     * from the disposition vocabulary.
+     */
+    public function test_a_push_that_fails_after_the_commit_landed_reports_the_commit_and_fails_the_run(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $output = $this->sync(['direction' => 'pull', '--commit' => true, '--push' => true], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $sha = $this->shortHead($root.'/site');
+        $printed = explode("\n", trim(str_replace($sha, '<sha>', $output)));
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 0 refused, 5 not evaluated.',
+            '  core     applied  committed <sha>  (2 pages)',
+            '  ui       not evaluated',
+            '  api      not evaluated',
+            '  sdk      not evaluated',
+            '  testing  not evaluated',
+            '  client   not evaluated',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice($printed, -10), $output);
+
+        // The unqualified sentence is not in a run that wrote and committed pages.
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // The run's own failure is its own line: printed above the block, so the
+        // block is still the last thing written, and naming both the commit that
+        // landed and what git said about the push.
+        $failure = array_search('pull core committed <sha> and the push of it failed.', $printed, true);
+        $block = array_search(
+            'docs:sync stopped. 1 package applied, 0 refused, 5 not evaluated.',
+            $printed,
+            true,
+        );
+
+        $this->assertIsInt($failure, $output);
+        $this->assertIsInt($block);
+        $this->assertLessThan($block, $failure);
+        // The path git reported is the realpath, which carries the `/private`
+        // prefix the fixture's own path does not, so the assertion runs from the
+        // placeholder outward rather than from the start of the path.
+        $this->assertStringContainsString('<root>/site and this run does not undo a commit it made.', $output);
+        $this->assertStringContainsString("The command \"'git' 'push'\" failed", $output);
+
+        // The commit the ledger claims is in the history it names, is this run's
+        // own, and left no uncommitted work behind it.
+        $this->assertSame(
+            "Sync core docs from the package repository.\nsync fixture",
+            $this->gitLog($root.'/site'),
+        );
+        $this->assertSame('', $this->porcelain($root.'/site'), $output);
+        $this->assertSame(self::POLICY_ON_SITE_AFTER_PULL."\n", file_get_contents($root.'/site/core/policies.md'));
+    }
+
+    /**
+     * The same failure with one package in scope, where no `not evaluated` line is
+     * left behind to carry the exit status: every disposition this run recorded is
+     * `applied`, and the run still failed. Exit status may not be read out of the
+     * dispositions alone once there is a failure above them, or a single-package
+     * `--push` that never reached its remote would exit 0.
+     */
+    public function test_a_run_whose_only_package_applied_still_fails_when_its_push_failed(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $output = $this->sync([
+            'direction' => 'pull',
+            'package' => 'core',
+            '--commit' => true,
+            '--push' => true,
+        ], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $sha = $this->shortHead($root.'/site');
+        $printed = trim(str_replace($sha, '<sha>', $output));
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 0 refused, 0 not evaluated.',
+            '  core  applied  committed <sha>  (2 pages)',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice(explode("\n", $printed), -5), $output);
+
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+        $this->assertStringContainsString('pull core committed <sha> and the push of it failed.', $printed);
+        $this->assertSame(
+            "Sync core docs from the package repository.\nsync fixture",
+            $this->gitLog($root.'/site'),
+        );
+    }
+
+    /**
+     * The same failure on the other side of the split, where the destination is a
+     * package repository instead of this site's pages — the direction the commit
+     * message, the pushed branch, and the operator's cleanup all belong to. The
+     * run's own line names the direction it was running in, and the ledger names
+     * the commit in that repository, which is why a push failure cannot be
+     * described once for both directions from the site's point of view.
+     */
+    public function test_a_failed_push_of_a_push_run_reports_the_commit_in_the_package_repository(): void
+    {
+        $root = $this->fixture('2.0');
+
+        $output = $this->sync([
+            'direction' => 'push',
+            'package' => 'core',
+            '--commit' => true,
+            '--push' => true,
+        ], $root, $exit);
+
+        $this->assertSame(SyncDocs::FAILURE, $exit, $output);
+
+        $sha = $this->shortHead($root.'/repo');
+        $printed = trim(str_replace($sha, '<sha>', $output));
+
+        $this->assertStringContainsString('push core committed <sha> and the push of it failed.', $printed);
+        $this->assertStringContainsString('<root>/repo and this run does not undo a commit it made.', $printed);
+
+        $this->assertSame([
+            'docs:sync stopped. 1 package applied, 0 refused, 0 not evaluated.',
+            '  core  applied  committed <sha>  (4 pages)',
+            '  applied pages are already committed in their destination repository; this',
+            '  run will not undo them. Nothing was written for the packages listed as',
+            '  refused or not evaluated.',
+        ], array_slice(explode("\n", $printed), -5), $output);
+
+        $this->assertStringNotContainsString('Nothing was written.', $output);
+
+        // The commit is in the package repository, which is the repository the
+        // operator now has to push by hand.
+        $this->assertSame("Sync core docs from streams.dev.\nsync fixture", $this->gitLog($root.'/repo'));
+        $this->assertSame('', $this->porcelain($root.'/repo'), $output);
+    }
+
+    /**
+     * The advisory pass may report; only the apply pass may write, and the apply
+     * pass plans again. A held plan is a claim about the tree it was read from,
+     * and every one of those trees has an upstream a third party can move.
+     *
+     * A test cannot race a real upstream, so this stands in for one: between the
+     * two plan() calls for core, a page arrives in the package repository and its
+     * page arrives on the site, each committed, which is the shape a fetch and
+     * merge would leave behind. The first plan cannot have seen them — they did
+     * not exist yet — so what this run writes is the proof of which plan it
+     * obeyed. A run that carried the advisory plan into the write would report
+     * two pages and leave `late.md` alone.
+     */
+    public function test_the_apply_pass_plans_again_and_the_second_plan_is_the_one_written(): void
+    {
+        $root = $this->fixtureWithAllSixCheckouts(false);
+
+        $command = new class extends SyncDocs
+        {
+            /** @var (callable(): void)|null */
+            public $mutate = null;
+
+            /** @var list<list<string>> */
+            public array $plans = [];
+
+            /** @param  array{copy: list<string>, keep: list<string>}  $plan */
+            protected function plan(string $direction, string $package, string $from, string $to, ?string $page): array
+            {
+                $plan = parent::plan($direction, $package, $from, $to, $page);
+
+                if ($package === 'core') {
+                    $this->plans[] = $plan['copy'];
+                }
+
+                return $plan;
+            }
+
+            /**
+             * The gap between the passes is the whole subject of this case, so
+             * this is where upstream moves: after the advisory pass has read and
+             * checked every package, before the apply pass reads any of them.
+             *
+             * @param  list<string>  $names
+             * @return array<string, DocsSyncRefusal>
+             */
+            protected function advisoryPass(string $direction, array $names, bool $verbose): array
+            {
+                $refusals = parent::advisoryPass($direction, $names, $verbose);
+
+                if ($this->mutate !== null) {
+                    ($this->mutate)();
+                    $this->mutate = null;
+                }
+
+                return $refusals;
+            }
+        };
+
+        $command->mutate = function () use ($root): void {
+            // The page and its destination, each in its own commit: a page with
+            // no site page is refused, and a page the site has not committed is
+            // refused as well, so this is the only way upstream can be ahead.
+            file_put_contents($root.'/repo/docs/late.md', <<<'MD'
+                ---
+                title: Late
+                nav_title: Late
+                description: What late does.
+                section: packages
+                package: core
+                order: 9
+                tags:
+                    - late
+                ---
+
+                Package late prose.
+
+                MD);
+            $this->commit($root.'/repo');
+
+            file_put_contents($root.'/site/core/late.md', <<<'MD'
+                ---
+                title: Late
+                status: partial
+                tracking_task: 255
+                nav_title: Late
+                description: What streams.dev has verified about late.
+                section: packages
+                package: core
+                order: 9
+                tags:
+                    - late
+                editorial_status: reviewed
+                ---
+
+                Site late prose.
+
+                MD);
+            $this->commit($root.'/site');
+        };
+
+        $command->setLaravel($this->app);
+
+        $buffer = new BufferedOutput;
+
+        $run = $command->run(new ArrayInput(['direction' => 'pull']), $buffer);
+        $written = $buffer->fetch();
+
+        // Two plans for the one package, and only the second one knows the page.
+        $this->assertSame([['introduction', 'policies'], ['introduction', 'late', 'policies']], $command->plans, $written);
+        $this->assertSame(SyncDocs::SUCCESS, $run, $written);
+
+        // The list the apply pass wrote from contains the page, which is the
+        // second plan's list: the advisory pass had read core already, and had
+        // it driven the write the file below would still be the site's own.
+        $this->assertStringContainsString('copy late.md', $written);
+
+        // The page the first plan could not have known about is here, and it is
+        // the package's prose with this site's governance back: a title and
+        // description from upstream, the readiness marker and the task reference
+        // from here.
+        $this->assertSame(<<<'MD'
+            ---
+            title: Late
+            status: partial
+            tracking_task: 255
+            nav_title: Late
+            description: What late does.
+            section: packages
+            package: core
+            order: 9
+            tags:
+                - late
+            editorial_status: reviewed
+            ---
+
+            Package late prose.
+
+            MD, (string) file_get_contents($root.'/site/core/late.md'));
+    }
+
+    /**
+     * A run asked for all six packages: every checkout exists and every page
+     * pairs, so the advisory pass has nothing to refuse on anywhere.
+     *
+     * `$uiScratch` is the whole difference between the shapes a multi-package run
+     * can end in. A file in ui's destination that this run did not make dirty is
+     * refused by the apply pass and not by the advisory pass — cleanliness is a
+     * claim about the moment a write happens, not about the moment a plan was
+     * read — so passing it gives a run that applied one package and stopped, and
+     * omitting it gives a run that completes.
+     */
+    protected function fixtureWithAllSixCheckouts(bool $uiScratch): string
+    {
+        $root = $this->fixture('2.0', withUi: true);
+        $this->removeFromPackage($root, 'helpers');
+
+        // The fixture's stand-in ui page carries only a title, which is what the
+        // descriptive-key gate refuses. It has to look like the page the real
+        // package writes, or the advisory pass would stop here for a reason that
+        // has nothing to do with what these cases are about.
+        file_put_contents($root.'/ui/docs/index.md', <<<'MD'
+            ---
+            title: Index
+            nav_title: Index
+            description: What ui's index covers.
+            section: getting-started
+            package: ui
+            order: 1
+            tags:
+                - ui
+            ---
+
+            Package index prose.
+            MD);
+        unlink($root.'/ui/docs/orphan.md');
+        $this->commit($root.'/ui');
+
+        foreach (PackageDocs::PACKAGES as $name => $package) {
+            if (in_array($name, ['core', 'ui'], true)) {
+                continue;
+            }
+
+            // A real checkout with nothing to sync: it must clear the advisory
+            // pass, and it must not be the reason anything else is reported.
+            mkdir($root.'/'.$name.'/docs', 0777, true);
+            mkdir($root.'/site/'.$name, 0777, true);
+            file_put_contents($root.'/'.$name.'/README.md', ucfirst($name)." docs fixture.\n");
+            $this->gitInit($root.'/'.$name, $package['branch']);
+            putenv('STREAMS_'.strtoupper($name).'_PATH='.$root.'/'.$name);
+        }
+
+        if ($uiScratch) {
+            file_put_contents($root.'/site/ui/scratch.md', "Work in progress that belongs to someone else.\n");
+        }
+
+        return $root;
+    }
+
+    /**
+     * The working tree of a fixture repository, as porcelain. `M core/policies.md`
+     * is the shape a rollback that failed leaves behind, and it is the evidence a
+     * report about what was written has to be checked against.
+     */
+    protected function porcelain(string $directory): string
+    {
+        $process = new Process(['git', 'status', '--porcelain'], $directory);
+        $process->mustRun();
+
+        return trim($process->getOutput());
+    }
+
+    /**
+     * The short hash a run would have printed for the commit it just made. Not
+     * `head()`: Illuminate's TestCase already owns that name for HTTP requests.
+     */
+    protected function shortHead(string $directory): string
+    {
+        $process = new Process(['git', 'rev-parse', '--short', 'HEAD'], $directory);
+        $process->mustRun();
+
+        return trim($process->getOutput());
     }
 
     public function test_a_paired_page_reports_unchanged_after_a_round_trip(): void

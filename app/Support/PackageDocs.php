@@ -216,6 +216,16 @@ class PackageDocs
         }
     }
 
+    /**
+     * Abbreviated commit a revision resolves to — the form a run report quotes
+     * back, because an operator reading "committed 2b1d1d7" recognises it in
+     * `git log` without copying anything.
+     */
+    public static function shortCommit(string $checkout, string $revision = 'HEAD'): string
+    {
+        return trim(static::git($checkout, ['rev-parse', '--short', $revision])['output']);
+    }
+
     public static function hasOrigin(string $checkout): bool
     {
         return static::git($checkout, ['remote', 'get-url', 'origin'])['code'] === 0;

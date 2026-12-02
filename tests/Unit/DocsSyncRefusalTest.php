@@ -3,22 +3,26 @@
 namespace Tests\Unit;
 
 use App\Console\Commands\SyncDocs;
+use App\Support\DocsSyncRefusal;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
 /**
- * A refusal is only actionable if the operator can act on the text they were
- * given, so these assert the whole message byte for byte rather than one
- * substring: which page, why, and what to do next. An earlier draft of these
- * messages ended a single-quoted string with '\n', which printed a literal
- * backslash-n at the one point in the output that tells whoever hit it that
- * nothing was written — the shape of assertion here is what catches that.
+ * A refusal `docs:sync` can be acted on, and a run can be accounted for.
  *
- * Each message bounds that claim to the package it refuses ("nothing was
- * written for core"), because packages are applied one after another and a
- * later refusal does not undo an earlier one. Whole-message equality is also
- * what keeps the claim bounded: an unqualified "Nothing was written." fails
- * these assertions on the last line.
+ * Those are two different texts and both are asserted here byte for byte. The
+ * first is the report an operator reads: which page, why, and what to do next.
+ * An earlier draft of these messages ended a single-quoted string with '\n',
+ * which printed a literal backslash-n at the one point in the output that tells
+ * whoever hit it that nothing was written — whole-message equality is what
+ * catches that, and it is also what keeps the claim bounded: an unqualified
+ * "Nothing was written." on the last line of a per-package refusal fails here,
+ * because packages are applied one after another and a later refusal does not
+ * undo an earlier one.
+ *
+ * The second text is the block a run that stopped early prints last, one line
+ * per package. It is asserted the same way, for the same reason: its words are
+ * quoted by people who were not watching the run.
  */
 class DocsSyncRefusalTest extends TestCase
 {
@@ -101,30 +105,130 @@ class DocsSyncRefusalTest extends TestCase
     }
 
     /**
-     * A refusal is scoped to its own package, so the run has to account for the
-     * packages before it separately. An empty ledger is the only state in which
-     * the command may be silent about what it applied, and a populated one names
-     * each package with what actually happened to it.
+     * The end of a run that did not reach every package is a block, one line per
+     * package, and the block is where a reader looks to find out what the run did
+     * to the packages the refusal does not name. These build dispositions with
+     * the command's own builders and assert the rendered block as a whole, so a
+     * word that drifts — `not evaluated` becoming `skipped`, a page count going
+     * missing — fails here rather than in someone's recollection of the output.
      */
-    public function test_a_failure_with_nothing_applied_before_it_claims_nothing_was_applied(): void
+    public function test_a_run_that_applied_nothing_prints_the_block_and_says_nothing_was_written(): void
     {
-        $refusal = 'pull ui refuses: orphan.md has no page here to restore governance from.';
-
-        $this->assertMessage($this->command()->failureFor([], $refusal), $refusal);
-    }
-
-    public function test_the_failure_names_each_package_the_run_had_applied_and_what_it_did(): void
-    {
-        $refusal = 'pull client refuses: orphan.md has no page here to restore governance from.';
+        $command = $this->command();
 
         $this->assertMessage(
-            $this->command()->failureFor(
-                ['core' => 'written', 'ui' => 'written and committed'],
-                $refusal
-            ),
+            $command->blockFor([
+                'core' => $command->refusedFor('core', 'helpers.md has no page here to restore governance from.'),
+            ]),
             <<<'TXT'
-            pull client refuses: orphan.md has no page here to restore governance from.
-              Applied earlier in this run: core (written), ui (written and committed). Those changes stand.
+            docs:sync stopped. 0 packages applied, 1 refused, 0 not evaluated.
+              core  refused  helpers.md has no page here to restore governance from.
+              Nothing was written.
+            TXT
+        );
+    }
+
+    public function test_the_block_prints_the_commit_and_the_page_count_of_a_package_it_applied(): void
+    {
+        $command = $this->command();
+
+        $this->assertMessage(
+            $command->blockFor([
+                'core' => $command->appliedFor('2b1d1d7', 1),
+                'ui' => $command->refusedFor('ui', 'orphan.md has no page here to restore governance from.'),
+                'api' => $command->notEvaluatedFor(),
+            ]),
+            <<<'TXT'
+            docs:sync stopped. 1 package applied, 1 refused, 1 not evaluated.
+              core  applied  committed 2b1d1d7  (1 page)
+              ui    refused  orphan.md has no page here to restore governance from.
+              api   not evaluated
+              applied pages are already committed in their destination repository; this
+              run will not undo them. Nothing was written for the packages listed as
+              refused or not evaluated.
+            TXT
+        );
+    }
+
+    /**
+     * `committed <sha>` and `written, not committed` are different promises: one
+     * says a commit exists, the other says no commit exists. A run that wrote a
+     * page and then refused before committing may not borrow the first, and it
+     * may not print an empty hash where a hash would have gone.
+     */
+    public function test_a_package_written_without_a_commit_is_not_permitted_to_borrow_one(): void
+    {
+        $command = $this->command();
+
+        $this->assertMessage(
+            $command->blockFor([
+                'core' => $command->appliedFor(null, 2),
+                'ui' => $command->refusedFor('ui', 'orphan.md has no page here to restore governance from.'),
+            ]),
+            <<<'TXT'
+            docs:sync stopped. 1 package applied, 1 refused, 0 not evaluated.
+              core  applied  written, not committed  (2 pages)
+              ui    refused  orphan.md has no page here to restore governance from.
+              applied pages are written in their destination repository as the lines above
+              record them, and this run will not undo them. Nothing was written for the
+              packages listed as refused or not evaluated.
+            TXT
+        );
+    }
+
+    /**
+     * A package the apply pass never reached is the case the block exists for.
+     * `ok`, `clean` and `unchanged` would each report a fact nobody checked, so
+     * the line says only that it was not evaluated — and it says it of itself,
+     * because every other package on the block is named by its own word.
+     *
+     * The header counts applied, refused and not evaluated, which is what the
+     * ruling specifies; a package reported `unchanged` is in neither count, and
+     * the lines under the header are the complete account, one per package.
+     */
+    public function test_a_package_the_run_never_reached_claims_nothing_about_itself(): void
+    {
+        $command = $this->command();
+
+        $this->assertMessage(
+            $command->blockFor([
+                'core' => $command->appliedFor('2b1d1d7', 1),
+                'ui' => $command->unchangedFor(),
+                'api' => $command->refusedFor('api', 'the docs checks failed.'),
+                'sdk' => $command->notEvaluatedFor(),
+            ]),
+            <<<'TXT'
+            docs:sync stopped. 1 package applied, 1 refused, 1 not evaluated.
+              core  applied  committed 2b1d1d7  (1 page)
+              ui    unchanged
+              api   refused  the docs checks failed.
+              sdk   not evaluated
+              applied pages are already committed in their destination repository; this
+              run will not undo them. Nothing was written for the packages listed as
+              refused or not evaluated.
+            TXT
+        );
+    }
+
+    /**
+     * The unqualified sentence is a claim about the whole run, and a run that
+     * wrote a page it could not put back has not earned it — not even when it
+     * committed nothing and applied no package. This is the one disposition the
+     * block's closing sentence cannot derive from counts alone.
+     */
+    public function test_a_refusal_that_left_a_page_behind_is_not_permitted_to_say_nothing_was_written(): void
+    {
+        $command = $this->command();
+
+        $reason = 'the docs checks failed, and this run could not put 1 of the files it wrote back.';
+
+        $this->assertMessage(
+            $command->blockFor(['core' => $command->refusedFor('core', $reason, 1)]),
+            <<<'TXT'
+            docs:sync stopped. 0 packages applied, 1 refused, 0 not evaluated.
+              core  refused  the docs checks failed, and this run could not put 1 of the files it wrote back.
+              Nothing was committed. The refusal above names files this run wrote that it
+              could not put back, so the tree it left is not the tree it found.
             TXT
         );
     }
@@ -153,10 +257,39 @@ class DocsSyncRefusalTest extends TestCase
                 return $this->outbound($direction, $package, $source, $destination);
             }
 
-            /** @param array<string, string> $applied */
-            public function failureFor(array $applied, string $message): string
+            /** @param array<string, array<string, mixed>> $dispositions */
+            public function blockFor(array $dispositions): string
             {
-                return $this->failure($applied, $message);
+                return $this->dispositionBlock($dispositions);
+            }
+
+            /** @return array<string, mixed> */
+            public function appliedFor(?string $sha, int $pages): array
+            {
+                return $this->applied($sha, $pages);
+            }
+
+            /** @return array<string, mixed> */
+            public function unchangedFor(): array
+            {
+                return $this->unchanged();
+            }
+
+            /** @return array<string, mixed> */
+            public function notEvaluatedFor(): array
+            {
+                return $this->notEvaluated();
+            }
+
+            /** @return array<string, mixed> */
+            public function refusedFor(string $package, string $reason, int $residue = 0): array
+            {
+                return $this->refusedBy(DocsSyncRefusal::raised(
+                    $package,
+                    $reason,
+                    ['the operator report; its text is asserted by the cases above'],
+                    $residue
+                ));
             }
         };
     }
