@@ -657,8 +657,8 @@ class SyncDocs extends Command
                     // committed history now: putting the files back would leave a
                     // tree disagreeing with a commit this run did make, and this
                     // ledger has no word that says "committed, not pushed". That
-                    // account is owed by a follow-up filed from t_40c3a64d instead
-                    // of being guessed at here, so this failure leaves as it came.
+                    // account is owed by t_4db9826d instead of being guessed at
+                    // here, so this failure leaves as it came.
                     throw $failure;
                 }
 
