@@ -32,6 +32,15 @@ class DocsSyncTest extends TestCase
     protected array $fixtures = [];
 
     /**
+     * What each redirected variable held when the process came in, captured
+     * before a test or the fixture can change it. `false` means it was unset, and
+     * "unset" is itself something to put back.
+     *
+     * @var array<string, string|false>
+     */
+    protected array $ambient = [];
+
+    /**
      * A page as this site writes it. The governance keys sit wherever the
      * author typed them, because a sync that re-sorts them is a sync that
      * rewrites a page it does not own.
@@ -110,15 +119,55 @@ class DocsSyncTest extends TestCase
         Package policy prose.
         MD;
 
-    protected function tearDown(): void
+    /**
+     * Every environment variable this class's fixture takes over: the site's docs
+     * root, and one package checkout path per documented package.
+     *
+     * @return list<string>
+     */
+    protected function redirected(): array
     {
-        putenv('STREAMS_DOCS_ROOT');
-        unset($_ENV['STREAMS_DOCS_ROOT']);
+        $variables = ['STREAMS_DOCS_ROOT'];
 
         foreach (PackageDocs::names() as $name) {
-            $variable = 'STREAMS_'.strtoupper($name).'_PATH';
-            putenv($variable);
-            unset($_ENV[$variable]);
+            $variables[] = 'STREAMS_'.strtoupper($name).'_PATH';
+        }
+
+        return $variables;
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Captured here, not inside fixture(), because a test that manufactures a
+        // hostile environment sets it immediately before calling fixture(). A
+        // snapshot taken after that would record the hostile value as the thing to
+        // restore, and tearDown would hand the leak back to the next class.
+        foreach ($this->redirected() as $variable) {
+            $this->ambient[$variable] = getenv($variable);
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        // Put back exactly what was found, the way DocsSyncGuardsTest does: an
+        // unset stays unset, a value comes back whole, and both putenv and $_ENV
+        // are written because env() reads through either. The shape this replaces
+        // was `putenv($variable)` with no `=`, which UNSETS — so as a restore it
+        // deleted whatever the developer had exported, and every later class in
+        // the same process then read an environment that looked clean because this
+        // one had destroyed the evidence (t_953ca14d).
+        foreach ($this->ambient as $variable => $value) {
+            if ($value === false) {
+                putenv($variable);
+                unset($_ENV[$variable]);
+
+                continue;
+            }
+
+            putenv($variable.'='.$value);
+            $_ENV[$variable] = $value;
         }
 
         foreach ($this->fixtures as $path) {
@@ -350,10 +399,13 @@ class DocsSyncTest extends TestCase
             // Nothing was written: to anywhere, and least of all to a checkout.
             $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
         } finally {
-            // tearDown() clears these with putenv($variable), which UNSETS them
-            // rather than restoring what the process came in with. Put back
-            // exactly what was found, so this test leaves the environment as it
-            // found it whether it passed or failed.
+            // Put back exactly what was found, so this test leaves the environment
+            // as it found it whether it passed or failed. tearDown() now restores
+            // these seven from the snapshot it took in setUp(), so this block is no
+            // longer the only thing standing between a hostile value and the next
+            // class (t_953ca14d). It stays because this is the code that dirtied
+            // them: a case that manufactures an environment hands it back on its own
+            // way out rather than trusting the class hook below it.
             foreach ($prior as $variable => $value) {
                 if ($value === false) {
                     putenv($variable);
