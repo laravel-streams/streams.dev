@@ -765,6 +765,78 @@ class DocsSyncTest extends TestCase
     }
 
     /**
+     * The other direction of that catch, which no case above drives: a `--push`
+     * that lands. Everything in this file that touches `--push` fails one, and
+     * it fails because the fixture's destination has no `origin` at all. That
+     * absence is load-bearing twice over — it is what makes the failure
+     * reachable without a network, and it is also why the success path had no
+     * test: there was nowhere to push to.
+     *
+     * The two directions are told apart by one comparison inside a catch, so a
+     * push that lands never reaches the code that decides — what this case guards
+     * is everything ahead of that comparison, where the failure is raised. A
+     * change that put every push through the run failure, by raising it before
+     * HEAD was compared, leaves the three failing cases above green: a push that
+     * was always going to fail still fails the same way. The operator's ordinary
+     * case, the one where `docs:sync --commit --push` is how docs get published,
+     * is the one that would break unnoticed, so it is the one that gets pinned
+     * here — and `pushed` is checked against the remote rather than read as a
+     * line, or a push that reported success without transporting anything would
+     * satisfy this test too.
+     *
+     * The origin is a bare repository inside the fixture root like every other
+     * path here, which is what the safety hold requires: nothing this test pushes
+     * to can outlive it, and nothing reaches a real remote.
+     */
+    public function test_a_push_that_lands_reports_both_lines_and_leaves_the_run_failure_alone(): void
+    {
+        $root = $this->fixture('2.0');
+
+        // helpers.md is a page only the package has, so the governance gate
+        // refuses this package and the run stops before it ever reaches commit().
+        // Remove it first, exactly as the all-six-checkouts fixture does, or this
+        // case would be about the gate and not about the push.
+        $this->removeFromPackage($root, 'helpers');
+
+        $origin = $this->withSiteOrigin($root);
+
+        $output = $this->sync([
+            'direction' => 'pull',
+            'package' => 'core',
+            '--commit' => true,
+            '--push' => true,
+        ], $root, $exit);
+
+        $this->assertSame(SyncDocs::SUCCESS, $exit, $output);
+
+        // The two lines the operator reads, in order, and nothing after them:
+        // the ledger block belongs to a stopped run, so a run that reached its
+        // remote ends on the push.
+        $this->assertSame(
+            ['  committed', '  pushed'],
+            array_slice(explode("\n", trim($output)), -2),
+            $output,
+        );
+
+        // The committed-then-failed branch did not fire, and said so in neither
+        // of the two ways it can: as the run's own line, or as the block that
+        // line is printed above.
+        $this->assertStringNotContainsString('push of it failed', $output);
+        $this->assertStringNotContainsString('docs:sync stopped.', $output);
+
+        // `pushed` is a claim about a remote, so it is checked against the
+        // remote: `main` there is the very commit this run made in the
+        // destination, with its own subject, and the destination has nothing
+        // uncommitted left over behind it.
+        $this->assertSame($this->shortHead($root.'/site'), $this->shortHead($origin, 'main'), $output);
+        $this->assertSame(
+            "Sync core docs from the package repository.\nsync fixture",
+            $this->gitLog($origin, 'main'),
+        );
+        $this->assertSame('', $this->porcelain($root.'/site'), $output);
+    }
+
+    /**
      * The same failure on the other side of the split, where the destination is a
      * package repository instead of this site's pages — the direction the commit
      * message, the pushed branch, and the operator's cleanup all belong to. The
@@ -1019,12 +1091,14 @@ class DocsSyncTest extends TestCase
     }
 
     /**
-     * The short hash a run would have printed for the commit it just made. Not
+     * The short hash for a revision in a fixture repository — `HEAD` unless the
+     * case is about a branch, which is the only way a test can name an upstream
+     * without depending on what the repository happens to have checked out. Not
      * `head()`: Illuminate's TestCase already owns that name for HTTP requests.
      */
-    protected function shortHead(string $directory): string
+    protected function shortHead(string $directory, string $revision = 'HEAD'): string
     {
-        $process = new Process(['git', 'rev-parse', '--short', 'HEAD'], $directory);
+        $process = new Process(['git', 'rev-parse', '--short', $revision], $directory);
         $process->mustRun();
 
         return trim($process->getOutput());
@@ -1112,6 +1186,32 @@ class DocsSyncTest extends TestCase
     {
         unlink($root.'/repo/docs/'.$id.'.md');
         $this->commit($root.'/repo');
+    }
+
+    /**
+     * Give the site repository the thing every other case here withholds: a
+     * reachable `origin`. It is a bare repository inside the fixture root, so it
+     * is created and destroyed with the fixture and there is no path from this
+     * suite to a real remote — the same property the safety hold and the
+     * no-origin cases depend on, kept while still exercising a push that lands.
+     *
+     * The two settings the bare `git push` inside the command reads are pinned on
+     * the repository rather than left to the developer's global config: which
+     * branch a new repository starts on, and what a `git push` with no refspec
+     * pushes. Both have a default that works here and a setting that does not
+     * (`nothing` makes a bare push an error), and a proof of the ordinary path
+     * that reddened on someone's dotfiles would be a flake, not a finding.
+     */
+    protected function withSiteOrigin(string $root): string
+    {
+        $origin = $root.'/site-origin.git';
+
+        $this->git($root, ['git', 'init', '--bare', '-b', 'main', $origin]);
+        $this->git($root.'/site', ['git', 'config', 'push.default', 'simple']);
+        $this->git($root.'/site', ['git', 'remote', 'add', 'origin', $origin]);
+        $this->git($root.'/site', ['git', 'push', '-q', '--set-upstream', 'origin', 'main']);
+
+        return $origin;
     }
 
     protected function fixture(string $branch, bool $withUi = false): string
@@ -1210,11 +1310,13 @@ class DocsSyncTest extends TestCase
 
     /**
      * Commit subjects, newest first, so a test can say exactly how many commits
-     * a run made and which side of the split they landed on.
+     * a run made and which side of the split they landed on. `$revision` names the
+     * branch to read rather than the checked-out head, which is how a remote —
+     * which has no working tree and no opinion about checkout — gets audited.
      */
-    protected function gitLog(string $directory): string
+    protected function gitLog(string $directory, string $revision = 'HEAD'): string
     {
-        $process = new Process(['git', 'log', '--format=%s'], $directory);
+        $process = new Process(['git', 'log', '--format=%s', $revision], $directory);
         $process->mustRun();
 
         return trim($process->getOutput());
