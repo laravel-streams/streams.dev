@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Console\Commands\SyncDocs;
+use App\Support\PackageDocs;
 use Illuminate\Support\Facades\Artisan;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
@@ -20,13 +21,83 @@ use Tests\TestCase;
  *
  * The freshness gate needs a remote, so the fixtures here build one. Every case
  * runs against temp directories; nothing here touches a real package repository.
+ * The second half of that sentence is fixture()'s job rather than a property of
+ * these tests: it redirects every package path into its own temp tree, because a
+ * checkout path exported in the shell the suite was started from would otherwise
+ * be read as the real thing.
  */
 class DocsSyncGuardsTest extends TestCase
 {
     /** @var list<string> */
     protected array $fixtures = [];
 
+    /**
+     * What each redirected variable held when the process came in, captured
+     * before a test or the fixture can change it. `false` means it was unset, and
+     * "unset" is itself something to put back.
+     *
+     * @var array<string, string|false>
+     */
+    protected array $ambient = [];
+
     protected string $output = '';
+
+    /**
+     * Every environment variable this class's fixture takes over: the site's docs
+     * root, and one package checkout path per documented package.
+     *
+     * @return list<string>
+     */
+    protected function redirected(): array
+    {
+        $variables = ['STREAMS_DOCS_ROOT'];
+
+        foreach (PackageDocs::names() as $name) {
+            $variables[] = 'STREAMS_'.strtoupper($name).'_PATH';
+        }
+
+        return $variables;
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Captured here, not inside fixture(), because a test that manufactures a
+        // hostile environment sets it immediately before calling fixture(). A
+        // snapshot taken after that would record the hostile value as the thing to
+        // restore, and tearDown would hand the leak back to the next class.
+        foreach ($this->redirected() as $variable) {
+            $this->ambient[$variable] = getenv($variable);
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        // Put back exactly what was found: an unset stays unset, a value comes
+        // back whole, and both putenv and $_ENV are written because env() reads
+        // through either. A bare putenv($variable) UNSETS, so as a restore it
+        // deletes whatever the developer exported and hides that from every later
+        // class in the same process — which is how a leak becomes invisible
+        // rather than how it becomes impossible.
+        foreach ($this->ambient as $variable => $value) {
+            if ($value === false) {
+                putenv($variable);
+                unset($_ENV[$variable]);
+
+                continue;
+            }
+
+            putenv($variable.'='.$value);
+            $_ENV[$variable] = $value;
+        }
+
+        foreach ($this->fixtures as $path) {
+            $this->removeTree($path);
+        }
+
+        parent::tearDown();
+    }
 
     /**
      * A page as the package writes it: prose, and the seven descriptive keys it
@@ -48,19 +119,6 @@ class DocsSyncGuardsTest extends TestCase
 
             Package prose for {$id}.
             MD;
-    }
-
-    protected function tearDown(): void
-    {
-        putenv('STREAMS_DOCS_ROOT');
-        putenv('STREAMS_CORE_PATH');
-        unset($_ENV['STREAMS_DOCS_ROOT'], $_ENV['STREAMS_CORE_PATH']);
-
-        foreach ($this->fixtures as $path) {
-            $this->removeTree($path);
-        }
-
-        parent::tearDown();
     }
 
     public function test_a_pull_reads_a_checkout_that_is_exactly_its_upstream(): void
@@ -226,6 +284,101 @@ class DocsSyncGuardsTest extends TestCase
         $this->sync(['direction' => 'push', '--page' => 'policies'], expect: 1);
 
         $this->assertStringContainsString('docs:sync push <package>', $this->output);
+    }
+
+    /**
+     * The exposure this file had until its fixture started redirecting every
+     * package path: a case that names a package other than core, run from a shell
+     * that exports that package's STREAMS_*_PATH, resolved its checkout against
+     * the inherited directory — the developer's real checkout of it. Measured at
+     * the base of PR #85's stack, before the redirect landed here, a `push ui`
+     * planned against the exported path rather than against the fixture.
+     *
+     * The inherited values are directories inside the temp tree that do not
+     * exist. A proof must not name a real checkout (safety hold t_fd9b0558), and
+     * the redirect is target-independent, so nothing is lost by the substitution.
+     */
+    public function test_a_package_path_inherited_from_the_environment_cannot_reach_a_non_core_package(): void
+    {
+        $inherited = sys_get_temp_dir().'/streams-docs-inherited-'.bin2hex(random_bytes(4));
+
+        $hostile = [];
+
+        foreach (PackageDocs::names() as $name) {
+            $hostile['STREAMS_'.strtoupper($name).'_PATH'] = $inherited.'/'.$name;
+        }
+
+        $found = [];
+
+        // Set here, immediately before fixture(), so the run really does start
+        // from an environment that carries package paths.
+        foreach ($hostile as $variable => $value) {
+            $found[$variable] = getenv($variable);
+            putenv($variable.'='.$value);
+        }
+
+        try {
+            $root = $this->fixture();
+
+            // The mechanism: fixture() overwrote every inherited path, and the
+            // only one that comes back as something else is the checkout the
+            // fixture genuinely carries.
+            $carried = ['STREAMS_CORE_PATH' => $root.'/repo'];
+
+            foreach (PackageDocs::names() as $name) {
+                $carried['STREAMS_'.strtoupper($name).'_PATH'] ??= $root.'/absent/'.$name;
+            }
+
+            foreach ($carried as $variable => $value) {
+                $this->assertSame(
+                    $value,
+                    getenv($variable),
+                    $variable.' reached the run as an inherited value.'
+                );
+            }
+
+            // Then the exposure: a push of one non-core package, which is the
+            // first case in this file that resolves a path other than core's. It
+            // is refused — no checkout is on the branch this site documents — and
+            // the refusal is about the fixture, not about the inherited directory.
+            $this->sync(['direction' => 'push', 'package' => 'ui'], expect: 1);
+
+            $this->assertStringNotContainsString(
+                basename($inherited),
+                $this->output,
+                'the run resolved ui against the inherited path:'.PHP_EOL.$this->output
+            );
+
+            $reported = str_replace([$root, realpath($root) ?: $root], '<root>', $this->output);
+
+            $this->assertStringContainsString('<root>/absent/ui', $reported);
+
+            // And nothing was created there, in either direction.
+            $this->assertDirectoryDoesNotExist($inherited);
+        } finally {
+            // Put back exactly what was found, mid-failure included, so this test
+            // cannot leave the inherited values standing for the tests after it.
+            foreach ($found as $variable => $value) {
+                if ($value === false) {
+                    putenv($variable);
+                    unset($_ENV[$variable]);
+
+                    continue;
+                }
+
+                putenv($variable.'='.$value);
+                $_ENV[$variable] = $value;
+            }
+        }
+
+        // What the finally restores is part of what this test is for. A hostile
+        // environment manufactured here must not stand for the tests that follow
+        // it, and an unset has to come back unset — assertSame against the value
+        // captured above covers both, because getenv() returns false for a
+        // variable that is not set.
+        foreach ($found as $variable => $value) {
+            $this->assertSame($value, getenv($variable), $variable.' outlived the test that set it.');
+        }
     }
 
     public function test_a_check_that_disagrees_with_a_pull_puts_the_tree_back(): void
@@ -508,6 +661,29 @@ class DocsSyncGuardsTest extends TestCase
         $this->gitInit($root.'/repo', '2.0', 'Package page');
         $this->git($root.'/repo', 'remote', 'add', 'origin', $root.'/origin');
         $this->git($root.'/repo', 'push', '-q', '-u', 'origin', '2.0');
+
+        // Every package path is pointed at a directory that does not exist,
+        // unconditionally. A package left unpointed resolves its candidates
+        // against base_path() and reaches a real checkout, and one whose path came
+        // from the ambient shell — an exported STREAMS_UI_PATH, say — reaches the
+        // developer's checkout of it. Nothing here may read either, let alone
+        // write to one, so the redirect wins over the environment rather than
+        // deferring to it: safety hold t_fd9b0558 is about the real repository,
+        // not only about the fallback case. This is the twin of the hole PR #85
+        // closed in DocsSyncTest::fixture(), and the ordering below is what
+        // closed it: a loop that ran after these two lines would leave the five
+        // packages this fixture does not carry pointed at whatever the shell
+        // handed the process.
+        //
+        // The order below is the mechanism, so it is load-bearing. This loop runs
+        // first and the checkout this fixture genuinely carries — core — is named
+        // after it, so core still wins. A path set BEFORE this loop is
+        // overwritten, which is the safe direction to fail: the run reports the
+        // package as absent and the test goes red, rather than quietly operating
+        // on someone's checkout.
+        foreach (PackageDocs::names() as $name) {
+            putenv('STREAMS_'.strtoupper($name).'_PATH='.$root.'/absent/'.$name);
+        }
 
         putenv('STREAMS_DOCS_ROOT='.$root.'/site');
         putenv('STREAMS_CORE_PATH='.$root.'/repo');
