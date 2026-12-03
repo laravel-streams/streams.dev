@@ -268,6 +268,107 @@ class DocsSyncTest extends TestCase
     }
 
     /**
+     * Every package path this fixture does not carry points at a directory that
+     * does not exist, so a full run names five packages as plainly absent and
+     * says where it looked. That redirect is the only thing standing between this
+     * suite and a developer's real checkout, so a STREAMS_<NAME>_PATH inherited
+     * from the ambient shell has to lose to it. It used to win: fixture() set
+     * each path only when the variable was unset, so an exported
+     * STREAMS_UI_PATH survived and the run read the developer's ui checkout of
+     * that package — which this suite may read neither, let alone write to
+     * (safety hold t_fd9b0558).
+     *
+     * The hostile values name a directory inside the temp dir that is not there,
+     * never a real checkout: what is under test is which path the run reports,
+     * and that does not depend on the target existing.
+     *
+     * All six are set, because one line of the block proves one variable. The
+     * `core` line is the control — it reports a governance refusal read from the
+     * checkout this fixture genuinely carries, so it shows the redirect does not
+     * reach past itself. That a carried checkout wins is ordering, not a lookup:
+     * the other direction is pinned by the case below, where ui is a carried
+     * checkout and has to be the one that refuses on orphan.md.
+     */
+    public function test_a_package_path_inherited_from_the_environment_cannot_bypass_the_absent_redirect(): void
+    {
+        $hostile = [];
+
+        foreach (PackageDocs::names() as $name) {
+            $hostile['STREAMS_'.strtoupper($name).'_PATH'] =
+                sys_get_temp_dir().'/streams-docs-inherited-'.bin2hex(random_bytes(4)).'/'.$name;
+        }
+
+        $prior = [];
+
+        foreach ($hostile as $variable => $value) {
+            $prior[$variable] = getenv($variable);
+            putenv($variable.'='.$value);
+        }
+
+        try {
+            $root = $this->fixture('2.0');
+            $output = $this->sync(['direction' => 'pull'], $root, $exit);
+
+            // The mechanism first: fixture() overwrote every inherited path, and
+            // the only one that comes back as something else is the checkout the
+            // fixture genuinely carries.
+            $carried = ['STREAMS_CORE_PATH' => $root.'/repo'];
+
+            foreach (PackageDocs::names() as $name) {
+                $carried['STREAMS_'.strtoupper($name).'_PATH'] ??= $root.'/absent/'.$name;
+            }
+
+            foreach ($carried as $variable => $value) {
+                $this->assertSame(
+                    $value,
+                    getenv($variable),
+                    $variable.' reached the run as an inherited value.'
+                );
+            }
+
+            // The effect, in the block the suite already asserts line for line:
+            // ui is absent at the fixture's path, not at the inherited one.
+            $this->assertSame(SyncDocs::FAILURE, $exit);
+
+            $this->assertSame([
+                'docs:sync stopped. 0 packages applied, 6 refused, 0 not evaluated.',
+                '  core     refused  helpers.md has no page here to restore governance from.',
+                '  ui       refused  No ui checkout is on 1.0. Looked in <root>/absent/ui.',
+                '  api      refused  No api checkout is on 1.0. Looked in <root>/absent/api.',
+                '  sdk      refused  No sdk checkout is on 1.0. Looked in <root>/absent/sdk.',
+                '  testing  refused  No testing checkout is on 1.0. Looked in <root>/absent/testing.',
+                '  client   refused  No client checkout is on master. Looked in <root>/absent/client.',
+                '  Nothing was written.',
+            ], array_slice(explode("\n", trim($output)), -8));
+
+            // And no inherited path surfaces anywhere in the run — in this block,
+            // or in the prose the refusing packages write above it.
+            foreach ($hostile as $variable => $value) {
+                $this->assertStringNotContainsString($value, $output, $variable.' was read instead of the fixture.');
+            }
+
+            // Nothing was written: to anywhere, and least of all to a checkout.
+            $this->assertSame('sync fixture', $this->gitLog($root.'/site'));
+        } finally {
+            // tearDown() clears these with putenv($variable), which UNSETS them
+            // rather than restoring what the process came in with. Put back
+            // exactly what was found, so this test leaves the environment as it
+            // found it whether it passed or failed.
+            foreach ($prior as $variable => $value) {
+                if ($value === false) {
+                    putenv($variable);
+                    unset($_ENV[$variable]);
+
+                    continue;
+                }
+
+                putenv($variable.'='.$value);
+                $_ENV[$variable] = $value;
+            }
+        }
+    }
+
+    /**
      * The documented default invocation — `docs:sync pull`, no package argument
      * — reads every package before it writes any of them. That ordering is what
      * these cases pin down, because the two halves of it fail differently.
@@ -1244,25 +1345,31 @@ class DocsSyncTest extends TestCase
         $this->gitInit($root.'/site', 'main');
         $this->gitInit($root.'/repo', $branch);
 
+        // Every package path is pointed at a directory that does not exist,
+        // unconditionally. A package left unpointed would resolve its candidates
+        // against base_path() and reach a real checkout, and one whose path came
+        // from the ambient shell — an exported STREAMS_UI_PATH, say — would reach
+        // the developer's checkout of it. This suite may read neither, let alone
+        // write to one, so the redirect wins over the environment rather than
+        // deferring to it: safety hold t_fd9b0558 is about the real repository,
+        // not only about the fallback case.
+        //
+        // The order below is the mechanism, so it is load-bearing. This loop runs
+        // first and the checkouts the fixture genuinely carries are named after
+        // it — core, and ui when asked for — so those still win, as does any path
+        // a caller adds later. A path set BEFORE this loop is overwritten, which
+        // is the safe direction to fail: the run reports the package as absent and
+        // the test goes red, rather than quietly operating on someone's checkout.
+        foreach (PackageDocs::names() as $name) {
+            putenv('STREAMS_'.strtoupper($name).'_PATH='.$root.'/absent/'.$name);
+        }
+
         putenv('STREAMS_DOCS_ROOT='.$root.'/site');
         putenv('STREAMS_CORE_PATH='.$root.'/repo');
 
         if ($withUi) {
             $this->gitInit($root.'/ui', '1.0');
             putenv('STREAMS_UI_PATH='.$root.'/ui');
-        }
-
-        // A package this fixture does not carry must not fall back to a real
-        // checkout either: PackageDocs resolves its candidates against
-        // base_path(), and this suite is not allowed to read one, let alone
-        // write to one. Pointing the rest at a directory that does not exist
-        // means a run that reaches them fails there instead.
-        foreach (PackageDocs::names() as $name) {
-            $variable = 'STREAMS_'.strtoupper($name).'_PATH';
-
-            if (($value = getenv($variable)) === false || $value === '') {
-                putenv($variable.'='.$root.'/absent/'.$name);
-            }
         }
 
         $this->fixtures[] = $root;
