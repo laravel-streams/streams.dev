@@ -6,6 +6,7 @@ use App\Console\Commands\SyncDocs;
 use App\Support\PackageDocs;
 use Illuminate\Support\Facades\Artisan;
 use Symfony\Component\Process\Process;
+use Tests\Support\PackageDocsEnvironment;
 use Tests\TestCase;
 
 /**
@@ -28,69 +29,27 @@ use Tests\TestCase;
  */
 class DocsSyncGuardsTest extends TestCase
 {
+    use PackageDocsEnvironment;
+
     /** @var list<string> */
     protected array $fixtures = [];
 
-    /**
-     * What each redirected variable held when the process came in, captured
-     * before a test or the fixture can change it. `false` means it was unset, and
-     * "unset" is itself something to put back.
-     *
-     * @var array<string, string|false>
-     */
-    protected array $ambient = [];
-
     protected string $output = '';
-
-    /**
-     * Every environment variable this class's fixture takes over: the site's docs
-     * root, and one package checkout path per documented package.
-     *
-     * @return list<string>
-     */
-    protected function redirected(): array
-    {
-        $variables = ['STREAMS_DOCS_ROOT'];
-
-        foreach (PackageDocs::names() as $name) {
-            $variables[] = 'STREAMS_'.strtoupper($name).'_PATH';
-        }
-
-        return $variables;
-    }
 
     protected function setUp(): void
     {
         parent::setUp();
 
-        // Captured here, not inside fixture(), because a test that manufactures a
-        // hostile environment sets it immediately before calling fixture(). A
-        // snapshot taken after that would record the hostile value as the thing to
-        // restore, and tearDown would hand the leak back to the next class.
-        foreach ($this->redirected() as $variable) {
-            $this->ambient[$variable] = getenv($variable);
-        }
+        // Snapshot here, never inside fixture(): a test that manufactures a hostile
+        // environment sets it immediately before calling fixture(), so a snapshot
+        // taken after that would record the hostile value as the thing to restore,
+        // and tearDown would hand the leak back to the next class.
+        $this->ambient = $this->snapshotPackageDocsEnvironment();
     }
 
     protected function tearDown(): void
     {
-        // Put back exactly what was found: an unset stays unset, a value comes
-        // back whole, and both putenv and $_ENV are written because env() reads
-        // through either. A bare putenv($variable) UNSETS, so as a restore it
-        // deletes whatever the developer exported and hides that from every later
-        // class in the same process — which is how a leak becomes invisible
-        // rather than how it becomes impossible.
-        foreach ($this->ambient as $variable => $value) {
-            if ($value === false) {
-                putenv($variable);
-                unset($_ENV[$variable]);
-
-                continue;
-            }
-
-            putenv($variable.'='.$value);
-            $_ENV[$variable] = $value;
-        }
+        $this->restorePackageDocsEnvironment($this->ambient);
 
         foreach ($this->fixtures as $path) {
             $this->removeTree($path);
