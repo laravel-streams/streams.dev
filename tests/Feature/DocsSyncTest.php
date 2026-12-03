@@ -1244,25 +1244,31 @@ class DocsSyncTest extends TestCase
         $this->gitInit($root.'/site', 'main');
         $this->gitInit($root.'/repo', $branch);
 
+        // Every package path is pointed at a directory that does not exist,
+        // unconditionally. A package left unpointed would resolve its candidates
+        // against base_path() and reach a real checkout, and one whose path came
+        // from the ambient shell — an exported STREAMS_UI_PATH, say — would reach
+        // the developer's checkout of it. This suite may read neither, let alone
+        // write to one, so the redirect wins over the environment rather than
+        // deferring to it: safety hold t_fd9b0558 is about the real repository,
+        // not only about the fallback case.
+        //
+        // The order below is the mechanism, so it is load-bearing. This loop runs
+        // first and the checkouts the fixture genuinely carries are named after
+        // it — core, and ui when asked for — so those still win, as does any path
+        // a caller adds later. A path set BEFORE this loop is overwritten, which
+        // is the safe direction to fail: the run reports the package as absent and
+        // the test goes red, rather than quietly operating on someone's checkout.
+        foreach (PackageDocs::names() as $name) {
+            putenv('STREAMS_'.strtoupper($name).'_PATH='.$root.'/absent/'.$name);
+        }
+
         putenv('STREAMS_DOCS_ROOT='.$root.'/site');
         putenv('STREAMS_CORE_PATH='.$root.'/repo');
 
         if ($withUi) {
             $this->gitInit($root.'/ui', '1.0');
             putenv('STREAMS_UI_PATH='.$root.'/ui');
-        }
-
-        // A package this fixture does not carry must not fall back to a real
-        // checkout either: PackageDocs resolves its candidates against
-        // base_path(), and this suite is not allowed to read one, let alone
-        // write to one. Pointing the rest at a directory that does not exist
-        // means a run that reaches them fails there instead.
-        foreach (PackageDocs::names() as $name) {
-            $variable = 'STREAMS_'.strtoupper($name).'_PATH';
-
-            if (($value = getenv($variable)) === false || $value === '') {
-                putenv($variable.'='.$root.'/absent/'.$name);
-            }
         }
 
         $this->fixtures[] = $root;
