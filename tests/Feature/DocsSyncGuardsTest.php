@@ -286,6 +286,101 @@ class DocsSyncGuardsTest extends TestCase
         $this->assertStringContainsString('docs:sync push <package>', $this->output);
     }
 
+    /**
+     * The exposure this file had until its fixture started redirecting every
+     * package path: a case that names a package other than core, run from a shell
+     * that exports that package's STREAMS_*_PATH, resolved its checkout against
+     * the inherited directory — the developer's real checkout of it. Measured at
+     * the base of PR #85's stack, before the redirect landed here, a `push ui`
+     * planned against the exported path rather than against the fixture.
+     *
+     * The inherited values are directories inside the temp tree that do not
+     * exist. A proof must not name a real checkout (safety hold t_fd9b0558), and
+     * the redirect is target-independent, so nothing is lost by the substitution.
+     */
+    public function test_a_package_path_inherited_from_the_environment_cannot_reach_a_non_core_package(): void
+    {
+        $inherited = sys_get_temp_dir().'/streams-docs-inherited-'.bin2hex(random_bytes(4));
+
+        $hostile = [];
+
+        foreach (PackageDocs::names() as $name) {
+            $hostile['STREAMS_'.strtoupper($name).'_PATH'] = $inherited.'/'.$name;
+        }
+
+        $found = [];
+
+        // Set here, immediately before fixture(), so the run really does start
+        // from an environment that carries package paths.
+        foreach ($hostile as $variable => $value) {
+            $found[$variable] = getenv($variable);
+            putenv($variable.'='.$value);
+        }
+
+        try {
+            $root = $this->fixture();
+
+            // The mechanism: fixture() overwrote every inherited path, and the
+            // only one that comes back as something else is the checkout the
+            // fixture genuinely carries.
+            $carried = ['STREAMS_CORE_PATH' => $root.'/repo'];
+
+            foreach (PackageDocs::names() as $name) {
+                $carried['STREAMS_'.strtoupper($name).'_PATH'] ??= $root.'/absent/'.$name;
+            }
+
+            foreach ($carried as $variable => $value) {
+                $this->assertSame(
+                    $value,
+                    getenv($variable),
+                    $variable.' reached the run as an inherited value.'
+                );
+            }
+
+            // Then the exposure: a push of one non-core package, which is the
+            // first case in this file that resolves a path other than core's. It
+            // is refused — no checkout is on the branch this site documents — and
+            // the refusal is about the fixture, not about the inherited directory.
+            $this->sync(['direction' => 'push', 'package' => 'ui'], expect: 1);
+
+            $this->assertStringNotContainsString(
+                basename($inherited),
+                $this->output,
+                'the run resolved ui against the inherited path:'.PHP_EOL.$this->output
+            );
+
+            $reported = str_replace([$root, realpath($root) ?: $root], '<root>', $this->output);
+
+            $this->assertStringContainsString('<root>/absent/ui', $reported);
+
+            // And nothing was created there, in either direction.
+            $this->assertDirectoryDoesNotExist($inherited);
+        } finally {
+            // Put back exactly what was found, mid-failure included, so this test
+            // cannot leave the inherited values standing for the tests after it.
+            foreach ($found as $variable => $value) {
+                if ($value === false) {
+                    putenv($variable);
+                    unset($_ENV[$variable]);
+
+                    continue;
+                }
+
+                putenv($variable.'='.$value);
+                $_ENV[$variable] = $value;
+            }
+        }
+
+        // What the finally restores is part of what this test is for. A hostile
+        // environment manufactured here must not stand for the tests that follow
+        // it, and an unset has to come back unset — assertSame against the value
+        // captured above covers both, because getenv() returns false for a
+        // variable that is not set.
+        foreach ($found as $variable => $value) {
+            $this->assertSame($value, getenv($variable), $variable.' outlived the test that set it.');
+        }
+    }
+
     public function test_a_check_that_disagrees_with_a_pull_puts_the_tree_back(): void
     {
         $root = $this->fixture();
